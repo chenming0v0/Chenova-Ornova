@@ -9,6 +9,7 @@ mod media;
 mod media_driver;
 mod media_stream;
 mod peer;
+pub mod relay;
 mod runtime;
 mod session;
 pub(crate) mod tls;
@@ -17,10 +18,10 @@ pub use cancel::CancelHandle;
 pub use grant::Grant;
 pub use listener::DirectListener;
 pub use media::{
-    MediaAcceptor, MediaDatagrams, MediaRecvStream, MediaSendStream, MediaSession, MediaStream,
-    MEDIA_CHUNK_SIZE, MEDIA_DATAGRAM_CAP, MEDIA_MAX_STREAMS,
+    MEDIA_CHUNK_SIZE, MEDIA_DATAGRAM_CAP, MEDIA_MAX_STREAMS, MediaAcceptor, MediaDatagrams,
+    MediaRecvStream, MediaSendStream, MediaSession, MediaStream,
 };
-pub use peer::{DeviceTransportIdentity, PeerTrust, PROFILE};
+pub use peer::{DeviceTransportIdentity, PROFILE, PeerTrust};
 pub use session::DirectSession;
 
 #[cfg(test)]

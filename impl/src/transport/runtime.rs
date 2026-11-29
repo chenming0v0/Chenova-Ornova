@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    session::{self, Established, SessionParts},
     CancelHandle,
+    session::{self, Established, SessionParts},
 };
 use crate::{Error, Result};
 use std::{
     future::Future,
     net::UdpSocket,
-    sync::{mpsc, Arc},
+    sync::{Arc, mpsc},
     task::{Context, Poll, Wake, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc as queue;
+
+enum Socket {
+    Native(UdpSocket),
+    Abstract(Arc<dyn quinn::AsyncUdpSocket>),
+}
 
 pub(crate) struct RuntimeOwner {
     cancel: CancelHandle,
@@ -33,6 +38,30 @@ impl RuntimeOwner {
         socket.set_read_timeout(None)?;
         socket.set_write_timeout(None)?;
         socket.set_nonblocking(true)?;
+        Self::spawn_socket(Socket::Native(socket), server, cancel, operation)
+    }
+    pub fn spawn_abstract<F, Fut>(
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        server: Option<quinn::ServerConfig>,
+        cancel: CancelHandle,
+        operation: F,
+    ) -> Result<(Self, queue::Receiver<Result<SessionParts>>)>
+    where
+        F: FnOnce(quinn::Endpoint) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Established>> + Send + 'static,
+    {
+        Self::spawn_socket(Socket::Abstract(socket), server, cancel, operation)
+    }
+    fn spawn_socket<F, Fut>(
+        socket: Socket,
+        server: Option<quinn::ServerConfig>,
+        cancel: CancelHandle,
+        operation: F,
+    ) -> Result<(Self, queue::Receiver<Result<SessionParts>>)>
+    where
+        F: FnOnce(quinn::Endpoint) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Established>> + Send + 'static,
+    {
         let (ready, receiver) = queue::channel(1);
         let (done_tx, done) = mpsc::sync_channel(1);
         let signal = cancel.clone();
@@ -47,12 +76,10 @@ impl RuntimeOwner {
                         runtime.block_on(async {
                             let mut endpoint_config = quinn::EndpointConfig::default();
                             endpoint_config.supported_versions(vec![1]);
-                            let endpoint = match quinn::Endpoint::new(
-                                endpoint_config,
-                                server,
-                                socket,
-                                Arc::new(quinn::TokioRuntime),
-                            ) {
+                            let endpoint = match match socket {
+                                Socket::Native(socket) => quinn::Endpoint::new(endpoint_config, server, socket, Arc::new(quinn::TokioRuntime)),
+                                Socket::Abstract(socket) => quinn::Endpoint::new_with_abstract_socket(endpoint_config, server, socket, Arc::new(quinn::TokioRuntime)),
+                            } {
                                 Ok(value) => value,
                                 Err(error) => {
                                     let _ = ready.send(Err(error.into())).await;
@@ -80,6 +107,7 @@ impl RuntimeOwner {
                                     let _ = ready.send(Err(error)).await;
                                 }
                             }
+                            signal.cancel();
                             endpoint.close(0u32.into(), b"closed");
                             // 排空仅用于尽力发送标准关闭通知，永远不无限等待。
                             let _ = tokio::time::timeout(

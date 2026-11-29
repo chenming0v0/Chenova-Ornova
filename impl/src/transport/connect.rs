@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
+    CancelHandle, DirectSession, Grant,
     admission::{Authorize, Authorized, EnrollAccepted, EnrollRequest},
     framing,
     runtime::{self, RuntimeOwner},
     session::Established,
-    tls, CancelHandle, DirectSession, Grant,
+    tls,
 };
 use crate::{
-    identity::{device_id, hex, random_id},
     Error, Identity, Invitation, Result,
+    identity::{device_id, hex, random_id},
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::Duration,
@@ -206,6 +207,9 @@ fn connect(
     if invite.grant() != grant {
         return Err(Error::AuthorizationDenied);
     }
+    if invite.candidates().iter().any(|c| c.kind == "relay") {
+        return Err(Error::InvalidInput);
+    }
     if expected.is_some_and(|key| key != invite.public_key()) {
         return Err(Error::IdentityChanged);
     }
@@ -283,7 +287,7 @@ async fn select_path(
     }
     Err(failure)
 }
-async fn establish(
+pub(super) async fn establish(
     endpoint: quinn::Endpoint,
     identity: Identity,
     invite: Invitation,

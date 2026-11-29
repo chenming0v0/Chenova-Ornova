@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    framing, media, media_driver,
+    CancelHandle, Grant, framing, media, media_driver,
     runtime::{self, RuntimeOwner},
-    CancelHandle, Grant,
 };
 use crate::{
+    Error, MAX_MESSAGE, Result,
     identity::{device_id, hex},
-    Error, Result, MAX_MESSAGE,
 };
 use std::{
     net::SocketAddr,
@@ -28,6 +27,8 @@ pub(crate) struct Command {
     reply: mpsc::Sender<Result<()>>,
 }
 pub(crate) struct SessionParts {
+    connection: quinn::Connection,
+    relayed: bool,
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<Result<Vec<u8>>>,
     local: SocketAddr,
@@ -69,6 +70,15 @@ impl DirectSession {
             media,
             cancel,
         }
+    }
+    pub fn is_relay(&self) -> bool {
+        self.parts.relayed
+    }
+    pub fn rtt(&self) -> Duration {
+        self.parts.connection.rtt()
+    }
+    pub(super) fn mark_relay(&mut self) {
+        self.parts.relayed = true;
     }
     pub fn grant(&self) -> Grant {
         self.parts.grant
@@ -147,6 +157,8 @@ pub(crate) fn channels(established: &Established, endpoint: &quinn::Endpoint) ->
     };
     (
         SessionParts {
+            connection: established.connection.clone(),
+            relayed: false,
             commands,
             events: incoming,
             local: endpoint.local_addr().expect("活跃 Endpoint 有本地地址"),

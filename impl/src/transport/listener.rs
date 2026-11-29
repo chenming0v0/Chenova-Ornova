@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
+    CancelHandle, DirectSession, Grant, PeerTrust,
     admission::{Admission, Authorize, Authorized, EnrollRequest, State},
     framing,
     runtime::{self, RuntimeOwner},
     session::{Established, SessionParts},
-    tls, CancelHandle, DirectSession, Grant, PeerTrust,
+    tls,
 };
-use crate::{invite::unix_time, stun, Error, Identity, Invitation, Result};
+use crate::{Error, Identity, Invitation, Result, invite::unix_time, stun};
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{Arc, Mutex},
@@ -136,6 +137,9 @@ impl DirectListener {
         trusted: Option<PeerTrust>,
     ) -> Result<Self> {
         invite.validate()?;
+        if invite.candidates().iter().any(|c| c.kind == "relay") {
+            return Err(Error::InvalidInput);
+        }
         if identity.public_key() != invite.public_key()
             || identity.transport_identity()?.root_certificate_sha256
                 != invite.transport_identity().root_certificate_sha256
@@ -273,7 +277,7 @@ impl Drop for DirectListener {
     }
 }
 
-async fn listen(
+pub(super) async fn listen(
     endpoint: quinn::Endpoint,
     identity: Identity,
     admission: Admission,
