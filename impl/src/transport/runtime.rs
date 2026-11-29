@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    CancelHandle,
     session::{self, Established, SessionParts},
+    CancelHandle,
 };
 use crate::{Error, Result};
 use std::{
     future::Future,
     net::UdpSocket,
-    sync::{Arc, mpsc},
+    sync::{mpsc, Arc},
     task::{Context, Poll, Wake, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant},

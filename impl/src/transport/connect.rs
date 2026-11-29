@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    CancelHandle, DirectSession, Grant,
     admission::{Authorize, Authorized, EnrollAccepted, EnrollRequest},
     framing,
     runtime::{self, RuntimeOwner},
     session::Established,
-    tls,
+    tls, CancelHandle, DirectSession, Grant,
 };
 use crate::{
-    Error, Identity, Invitation, Result,
     identity::{device_id, hex, random_id},
+    Error, Identity, Invitation, Result,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::Duration,

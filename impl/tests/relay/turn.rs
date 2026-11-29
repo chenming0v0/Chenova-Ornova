@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 mod support;
 use ornova::{
-    CancelHandle, DirectListener, DirectSession, Grant, Identity, transport::relay::TurnAllocation,
+    transport::relay::TurnAllocation, CancelHandle, DirectListener, DirectSession, Grant, Identity,
 };
 use std::{
     thread,
@@ -72,11 +72,9 @@ fn turn_credentials_and_business_deadlines_fail_closed() {
     let cancel = short.cancel_handle();
     let address = short.local_addr();
     wait(|| cancel.is_cancelled(), Duration::from_secs(4));
-    assert!(
-        lease
-            .confirm_until(Instant::now() + Duration::from_secs(60))
-            .is_err()
-    );
+    assert!(lease
+        .confirm_until(Instant::now() + Duration::from_secs(60))
+        .is_err());
     drop(short);
     released(address);
 }
@@ -110,18 +108,16 @@ fn turn_wrong_peer_cannot_enter_quic_even_with_same_identity() {
     let h_invite = invite.clone();
     let pending =
         thread::spawn(move || a.accept(host, h_invite, trust, addresses[1], WAIT).unwrap());
-    assert!(
-        other
-            .connect(
-                client.clone(),
-                invite.clone(),
-                addresses[0],
-                [0x87; 16],
-                host_key,
-                Duration::from_secs(2)
-            )
-            .is_err()
-    );
+    assert!(other
+        .connect(
+            client.clone(),
+            invite.clone(),
+            addresses[0],
+            [0x87; 16],
+            host_key,
+            Duration::from_secs(2)
+        )
+        .is_err());
     let mut c = b
         .connect(client, invite, addresses[0], [0x87; 16], host_key, WAIT)
         .unwrap();
@@ -179,13 +175,11 @@ fn turn_refresh_survives_credential_window_without_extending_media() {
 fn turn_server_loss_closes_quic_and_bridge() {
     let (mut h, mut c, _) = pair(100);
     let pid = std::env::var("ORNOVA_TEST_TURN_PID").unwrap();
-    assert!(
-        std::process::Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
     wait(
         || h.cancel_handle().is_cancelled() && c.cancel_handle().is_cancelled(),
         Duration::from_secs(75),

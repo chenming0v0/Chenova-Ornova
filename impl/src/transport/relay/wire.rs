@@ -2,8 +2,8 @@
 //! 仅适配现成UDP实现；TURN帧编码、认证、解码均由turn库负责。
 use async_trait::async_trait;
 use quinn::{
-    AsyncUdpSocket, Runtime,
     udp::{RecvMeta, Transmit},
+    AsyncUdpSocket, Runtime,
 };
 use std::{
     collections::VecDeque,
@@ -11,8 +11,8 @@ use std::{
     io::{self, IoSliceMut},
     net::{SocketAddr, UdpSocket},
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
     },
 };
 use tokio::sync::Mutex;

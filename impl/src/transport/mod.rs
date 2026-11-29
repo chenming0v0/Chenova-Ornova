@@ -18,10 +18,10 @@ pub use cancel::CancelHandle;
 pub use grant::Grant;
 pub use listener::DirectListener;
 pub use media::{
-    MEDIA_CHUNK_SIZE, MEDIA_DATAGRAM_CAP, MEDIA_MAX_STREAMS, MediaAcceptor, MediaDatagrams,
-    MediaRecvStream, MediaSendStream, MediaSession, MediaStream,
+    MediaAcceptor, MediaDatagrams, MediaRecvStream, MediaSendStream, MediaSession, MediaStream,
+    MEDIA_CHUNK_SIZE, MEDIA_DATAGRAM_CAP, MEDIA_MAX_STREAMS,
 };
-pub use peer::{DeviceTransportIdentity, PROFILE, PeerTrust};
+pub use peer::{DeviceTransportIdentity, PeerTrust, PROFILE};
 pub use session::DirectSession;
 
 #[cfg(test)]

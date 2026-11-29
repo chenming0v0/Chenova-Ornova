@@ -2,8 +2,8 @@
 use super::MAX_QUIC_UDP;
 use crate::CancelHandle;
 use quinn::{
-    AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
+    AsyncUdpSocket, UdpPoller,
 };
 use std::{
     collections::VecDeque,

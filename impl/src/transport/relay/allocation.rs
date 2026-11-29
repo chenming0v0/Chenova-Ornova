@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    AllocationLease, TurnConfig,
     queue::{Bridge, Socket},
     wire::Wire,
+    AllocationLease, TurnConfig,
 };
-use crate::{CancelHandle, Error, Result, transport::runtime};
+use crate::{transport::runtime, CancelHandle, Error, Result};
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
     time::Duration,
 };

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    CancelHandle, Grant, framing, media, media_driver,
+    framing, media, media_driver,
     runtime::{self, RuntimeOwner},
+    CancelHandle, Grant,
 };
 use crate::{
-    Error, MAX_MESSAGE, Result,
     identity::{device_id, hex},
+    Error, Result, MAX_MESSAGE,
 };
 use std::{
     net::SocketAddr,
