@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ornova::{
     DirectListener, DirectSession, Error, Identity, Invitation, Result, PROTOCOL, VERSION,
 };
@@ -15,7 +16,7 @@ fn main() {
     if let Err(error) = run() {
         eprintln!(
             "{}",
-            serde_json::json!({"status":"error", "code":error.code()})
+            serde_json::json!({"status":"error", "code":error.code(), "message":if matches!(error, Error::UnsupportedVersion) { "请在对端重新生成邀请" } else { error.code() }})
         );
         std::process::exit(1);
     }
@@ -60,6 +61,13 @@ fn run() -> Result<()> {
                 serde_json::json!({"status":"created", "device_id":identity.device_id()})
             );
         }
+        [command, identity_file] if command == "transport-identity" => {
+            println!(
+                "{}",
+                serde_json::to_string(&identity(identity_file)?.transport_identity()?)
+                    .map_err(|_| Error::InvalidInput)?
+            );
+        }
         [command, identity_file, address, invite_file] if command == "listen" => {
             let address: SocketAddr = address.parse().map_err(|_| Error::InvalidInput)?;
             if Path::new(invite_file).exists() {
@@ -75,7 +83,7 @@ fn run() -> Result<()> {
             let mut session = listener.accept(Duration::from_secs(120))?;
             println!(
                 "{}",
-                serde_json::json!({"status":"connected", "session_id":session.session_id(), "peer_device_id":session.peer_device_id()})
+                serde_json::json!({"status":"connected", "session_id":session.session_id(), "peer_device_id":session.peer_device_id(), "peer_public_key":URL_SAFE_NO_PAD.encode(session.peer_public_key()), "protocol":PROTOCOL, "transport":ornova::TRANSPORT})
             );
             loop {
                 match session.recv(Duration::from_secs(60)) {
@@ -104,7 +112,7 @@ fn run() -> Result<()> {
             }
             println!(
                 "{}",
-                serde_json::json!({"status":"echo", "session_id":session.session_id(), "peer_device_id":session.peer_device_id(), "message":String::from_utf8_lossy(&response), "rtt_ms":start.elapsed().as_secs_f64()*1000.0})
+                serde_json::json!({"status":"echo", "session_id":session.session_id(), "peer_device_id":session.peer_device_id(), "peer_public_key":URL_SAFE_NO_PAD.encode(session.peer_public_key()), "protocol":PROTOCOL, "transport":ornova::TRANSPORT, "message":String::from_utf8_lossy(&response), "rtt_ms":start.elapsed().as_secs_f64()*1000.0})
             );
             session.close()?;
         }
@@ -119,7 +127,7 @@ fn run() -> Result<()> {
             );
         }
         _ => {
-            eprintln!("ornova version\nornova identity <new-private.pem>\nornova listen <private.pem> <advertised-ip:port> <new-invite-file>\nornova connect <private.pem> <invite-file> <message>\nornova stun <bind-ip:port> <server-ip:port>");
+            eprintln!("ornova version\nornova identity <new-private.pem>\nornova transport-identity <private.pem>\nornova listen <private.pem> <advertised-ip:port> <new-invite-file>\nornova connect <private.pem> <invite-file> <message>\nornova stun <bind-ip:port> <server-ip:port>");
             return Err(Error::InvalidInput);
         }
     }

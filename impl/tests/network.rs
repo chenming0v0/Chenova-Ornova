@@ -1,253 +1,184 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use ornova::{
-    punch::{probe, PunchContext},
-    stun, DirectListener, DirectSession, Error, Identity, Invitation,
-};
+use ornova::{stun, CancelHandle, DirectListener, DirectSession, Error, Identity, Invitation};
 use std::{
     net::UdpSocket,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::{Arc, Barrier},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+const BUDGET: Duration = Duration::from_secs(10);
 
+fn accept_poll(listener: &mut DirectListener) -> DirectSession {
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        match listener.accept(Duration::from_millis(2)) {
+            Ok(session) => return session,
+            Err(Error::Timeout) if Instant::now() < deadline => {}
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
+}
 #[test]
-fn two_endpoints_real_udp_echo_and_close() {
+fn enrollment_mtls_echo_listener_drop_and_reliable_backpressure() {
     let host = Identity::generate().unwrap();
     let client = Identity::generate().unwrap();
-    let host_id = host.device_id();
-    let client_id = client.device_id();
+    let client_key = client.public_key();
+    let host_key = host.public_key();
     let mut listener = DirectListener::bind(host, "127.0.0.1:0".parse().unwrap(), None).unwrap();
     let invite = listener.invite().unwrap();
+    let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let mut session = listener.accept(Duration::from_secs(5)).unwrap();
-        assert_eq!(session.peer_device_id(), client_id);
-        assert!(matches!(listener.invite(), Err(Error::Closed)));
-        for _ in 0..3 {
-            let data = session.recv(Duration::from_secs(5)).unwrap();
+        let mut session = accept_poll(&mut listener);
+        assert_eq!(session.peer_public_key(), client_key);
+        assert!(matches!(
+            listener.discover(address, Duration::from_millis(1)),
+            Err(Error::InvalidState)
+        ));
+        drop(listener);
+        for _ in 0..84 {
+            let data = session.recv(BUDGET).unwrap();
             session.send(&data).unwrap();
         }
-        assert!(matches!(
-            session.recv(Duration::from_secs(5)),
-            Err(Error::Closed)
-        ));
+        assert!(matches!(session.recv(BUDGET), Err(Error::Closed)));
     });
-    let mut session = DirectSession::connect(client, &invite, Duration::from_secs(5)).unwrap();
-    assert_eq!(session.peer_device_id(), host_id);
-    for data in [b"hello".as_slice(), "真实消息".as_bytes(), &[7; 512]] {
+    let mut session = DirectSession::connect(client, &invite, BUDGET).unwrap();
+    assert_eq!(session.peer_public_key(), host_key);
+    for data in [b"hello".as_slice(), "真实消息".as_bytes(), &[7; 512], &[]] {
         session.send(data).unwrap();
-        assert_eq!(session.recv(Duration::from_secs(5)).unwrap(), data);
+        assert_eq!(session.recv(BUDGET).unwrap(), data);
     }
     assert!(matches!(
         session.send(&[0; 513]),
         Err(Error::DatagramTooLarge)
     ));
+    for index in 0..80u8 {
+        session.send(&[index]).unwrap();
+    }
+    for index in 0..80u8 {
+        assert_eq!(session.recv(BUDGET).unwrap(), [index]);
+    }
     session.close().unwrap();
     server.join().unwrap();
+    UdpSocket::bind(address).unwrap();
 }
-
 #[test]
-fn same_socket_stun_then_bidirectional_probe_then_handshake() {
-    let alice = Identity::generate().unwrap();
-    let bob = Identity::generate().unwrap();
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let a = client_socket.local_addr().unwrap();
-    let b = server_socket.local_addr().unwrap();
-    let stun_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    stun_socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let stun_address = stun_socket.local_addr().unwrap();
+fn same_socket_stun_enrollment_and_mtls_keep_port() {
+    let host = Identity::generate().unwrap();
+    let client = Identity::generate().unwrap();
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let aa = a.local_addr().unwrap();
+    let ba = b.local_addr().unwrap();
+    let fixture = UdpSocket::bind("127.0.0.1:0").unwrap();
+    fixture.set_read_timeout(Some(BUDGET)).unwrap();
+    let fixture_addr = fixture.local_addr().unwrap();
     let fixture = thread::spawn(move || {
         for _ in 0..2 {
-            let mut bytes = [0; 1201];
-            let (length, source) = stun_socket.recv_from(&mut bytes).unwrap();
-            stun_socket
+            let mut bytes = [0; 2048];
+            let (len, source) = fixture.recv_from(&mut bytes).unwrap();
+            fixture
                 .send_to(
-                    &stun::binding_response(&bytes[..length], source).unwrap(),
+                    &stun::binding_response(&bytes[..len], source).unwrap(),
                     source,
                 )
                 .unwrap();
         }
     });
-    assert_eq!(
-        stun::discover(&client_socket, stun_address, Duration::from_secs(3)).unwrap(),
-        a
-    );
-    assert_eq!(
-        stun::discover(&server_socket, stun_address, Duration::from_secs(3)).unwrap(),
-        b
-    );
+    assert_eq!(stun::discover(&a, fixture_addr, BUDGET).unwrap(), aa);
+    let invite = Invitation::create(&host, ba, 600).unwrap();
+    let mut listener = DirectListener::from_socket(host, b, invite.clone(), None).unwrap();
+    assert_eq!(listener.discover(fixture_addr, BUDGET).unwrap(), ba);
     fixture.join().unwrap();
-    let invite = Invitation::create(&bob, b, 600).unwrap();
-    let session_id = [8; 16];
-    let client_context =
-        PunchContext::from_invitation(&invite, session_id, alice.public_key()).unwrap();
-    let server_context =
-        PunchContext::for_responder(&invite, session_id, alice.public_key()).unwrap();
-    let server_invite = invite.clone();
+    listener.set_punch_candidates(vec![aa]).unwrap();
     let server = thread::spawn(move || {
-        assert_eq!(
-            probe(
-                &server_socket,
-                &server_context,
-                &[a],
-                Duration::from_secs(5)
-            )
-            .unwrap(),
-            a
-        );
-        let mut listener =
-            DirectListener::from_socket(bob, server_socket, server_invite, None).unwrap();
-        let mut session = listener.accept(Duration::from_secs(5)).unwrap();
-        assert_eq!(session.local_addr().unwrap(), b);
-        let data = session.recv(Duration::from_secs(5)).unwrap();
+        let mut session = accept_poll(&mut listener);
+        assert_eq!(session.local_addr().unwrap(), ba);
+        let data = session.recv(BUDGET).unwrap();
         session.send(&data).unwrap();
-        let _ = session.recv(Duration::from_secs(5));
+        let _ = session.recv(BUDGET);
     });
-    let peer = probe(
-        &client_socket,
-        &client_context,
-        &[b],
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    let mut session = DirectSession::connect_socket(
-        alice,
-        invite,
-        client_socket,
-        peer,
-        session_id,
-        Duration::from_secs(5),
-        None,
-    )
-    .unwrap();
-    assert_eq!(session.local_addr().unwrap(), a);
-    session.send(b"same socket").unwrap();
-    assert_eq!(
-        session.recv(Duration::from_secs(5)).unwrap(),
-        b"same socket"
-    );
+    let mut session =
+        DirectSession::connect_socket(client, invite, a, ba, [8; 16], BUDGET, None).unwrap();
+    assert_eq!(session.local_addr().unwrap(), aa);
+    session.send(b"same port").unwrap();
+    assert_eq!(session.recv(BUDGET).unwrap(), b"same port");
     session.close().unwrap();
     server.join().unwrap();
 }
-
 #[test]
-fn lost_h2_h4_tampered_and_replayed_data_through_udp_proxy() {
+fn trusted_and_enrollment_modes_consume_concurrent_invitation_once() {
+    for enrollment in [false, true] {
+        let host = Identity::generate().unwrap();
+        let client = Identity::generate().unwrap();
+        let peer = client
+            .transport_identity()
+            .unwrap()
+            .peer_trust(client.public_key())
+            .unwrap();
+        let mut listener = if enrollment {
+            DirectListener::bind(host, "127.0.0.1:0".parse().unwrap(), None).unwrap()
+        } else {
+            DirectListener::bind_trusted(host, "127.0.0.1:0".parse().unwrap(), None, peer).unwrap()
+        };
+        let invite = listener.invite().unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let server = thread::spawn(move || {
+            let mut session = accept_poll(&mut listener);
+            let data = session.recv(BUDGET).unwrap();
+            session.send(&data).unwrap();
+            let _ = session.recv(BUDGET);
+        });
+        let mut joins = Vec::new();
+        for _ in 0..2 {
+            let gate = barrier.clone();
+            let client = if enrollment {
+                Identity::generate().unwrap()
+            } else {
+                client.clone()
+            };
+            let invite = invite.clone();
+            joins.push(thread::spawn(move || {
+                gate.wait();
+                match DirectSession::connect(client, &invite, Duration::from_secs(3)) {
+                    Ok(mut session) => {
+                        session.send(b"one winner").unwrap();
+                        assert_eq!(session.recv(BUDGET).unwrap(), b"one winner");
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }));
+        }
+        barrier.wait();
+        assert_eq!(
+            joins
+                .into_iter()
+                .map(|j| usize::from(j.join().unwrap()))
+                .sum::<usize>(),
+            1
+        );
+        server.join().unwrap();
+    }
+}
+#[test]
+fn cancellation_releases_connect_accept_and_recv_within_one_second() {
     let mut listener = DirectListener::bind(
         Identity::generate().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         None,
     )
     .unwrap();
-    let host_address = listener.local_addr().unwrap();
-    let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
-    proxy
-        .set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
-    let proxy_address = proxy.local_addr().unwrap();
-    let mut document: serde_json::Value = serde_json::from_str(
-        &Invitation::from_uri(&listener.invite().unwrap())
-            .unwrap()
-            .to_json()
-            .unwrap(),
-    )
-    .unwrap();
-    document["candidates"][0]["port"] = proxy_address.port().into();
-    let invite = Invitation::from_json(&document.to_string())
-        .unwrap()
-        .to_uri()
-        .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let proxy_stop = stop.clone();
-    let dropped = Arc::new(AtomicUsize::new(0));
-    let proxy_dropped = dropped.clone();
-    let forwarding = thread::spawn(move || {
-        let mut client = None;
-        let mut h2_lost = false;
-        let mut h4_lost = false;
-        let mut data_replayed = false;
-        let mut buffer = [0; 1201];
-        while !proxy_stop.load(Ordering::Acquire) {
-            let (length, source) = match proxy.recv_from(&mut buffer) {
-                Ok(value) => value,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue
-                }
-                Err(error) => panic!("{error}"),
-            };
-            if source != host_address {
-                client = Some(source);
-            }
-            let target = if source == host_address {
-                client.unwrap()
-            } else {
-                host_address
-            };
-            let kind = buffer[6];
-            if source == host_address && ((kind == 0x11 && !h2_lost) || (kind == 0x13 && !h4_lost))
-            {
-                if kind == 0x11 {
-                    h2_lost = true;
-                } else {
-                    h4_lost = true;
-                }
-                proxy_dropped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if source != host_address && kind == 0x20 && !data_replayed {
-                let mut tampered = buffer[..length].to_vec();
-                tampered[length - 1] ^= 1;
-                proxy.send_to(&tampered, target).unwrap();
-                proxy.send_to(&buffer[..length], target).unwrap();
-                data_replayed = true;
-            }
-            proxy.send_to(&buffer[..length], target).unwrap();
-        }
+    let address = listener.local_addr().unwrap();
+    let cancel = listener.cancel_handle();
+    let waiting = thread::spawn(move || {
+        assert!(matches!(listener.accept(BUDGET), Err(Error::Cancelled)));
     });
-    let server = thread::spawn(move || {
-        let mut session = listener.accept(Duration::from_secs(8)).unwrap();
-        // 应用尚未收包时，后台接收器仍须重发丢失的 H4。
-        thread::sleep(Duration::from_millis(1200));
-        let data = session.recv(Duration::from_secs(5)).unwrap();
-        assert_eq!(data, b"once");
-        session.send(&data).unwrap();
-        assert!(matches!(
-            session.recv(Duration::from_millis(250)),
-            Err(Error::Timeout)
-        ));
-        session.send(b"replay rejected").unwrap();
-        let _ = session.recv(Duration::from_secs(5));
-    });
-    let mut session = DirectSession::connect(
-        Identity::generate().unwrap(),
-        &invite,
-        Duration::from_secs(8),
-    )
-    .unwrap();
-    session.send(b"once").unwrap();
-    assert_eq!(session.recv(Duration::from_secs(5)).unwrap(), b"once");
-    assert_eq!(
-        session.recv(Duration::from_secs(5)).unwrap(),
-        b"replay rejected"
-    );
-    session.close().unwrap();
-    server.join().unwrap();
-    stop.store(true, Ordering::Release);
-    forwarding.join().unwrap();
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn unreachable_peer_has_bounded_failure() {
+    thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    cancel.cancel();
+    waiting.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    UdpSocket::bind(address).unwrap();
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let invite = Invitation::create(
         &Identity::generate().unwrap(),
@@ -255,48 +186,46 @@ fn unreachable_peer_has_bounded_failure() {
         600,
     )
     .unwrap();
-    let start = std::time::Instant::now();
-    let result = DirectSession::connect(
-        Identity::generate().unwrap(),
-        &invite.to_uri().unwrap(),
-        Duration::from_millis(150),
-    );
-    assert!(matches!(result, Err(Error::PunchTimeout)));
-    assert!(start.elapsed() < Duration::from_secs(2));
-}
-
-#[test]
-fn short_accept_timeouts_preserve_authenticated_pending_state() {
-    use ornova::handshake::Initiator;
-    let host = Identity::generate().unwrap();
-    let client = Identity::generate().unwrap();
-    let mut listener = DirectListener::bind(host, "127.0.0.1:0".parse().unwrap(), None).unwrap();
-    let address = listener.local_addr().unwrap();
-    let invite = Invitation::from_uri(&listener.invite().unwrap()).unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let initiator = Initiator::start(&client, invite, [4; 16]).unwrap();
-    socket.send_to(initiator.hello(), address).unwrap();
+    let local = socket.local_addr().unwrap();
+    let cancel = CancelHandle::new();
+    let signal = cancel.clone();
+    let waiting = thread::spawn(move || {
+        DirectSession::connect_socket_cancellable(
+            Identity::generate().unwrap(),
+            invite,
+            socket,
+            sink.local_addr().unwrap(),
+            [1; 16],
+            BUDGET,
+            None,
+            signal,
+        )
+    });
+    thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    cancel.cancel();
+    assert!(matches!(waiting.join().unwrap(), Err(Error::Cancelled)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    UdpSocket::bind(local).unwrap();
+}
+#[test]
+fn blackhole_has_bounded_punch_timeout() {
+    let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = sink.local_addr().unwrap();
+    let invite = Invitation::create(&Identity::generate().unwrap(), peer, 600).unwrap();
+    let start = Instant::now();
     assert!(matches!(
-        listener.accept(Duration::from_millis(100)),
-        Err(Error::Timeout)
+        DirectSession::connect_socket(
+            Identity::generate().unwrap(),
+            invite,
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            peer,
+            [1; 16],
+            Duration::from_millis(150),
+            None
+        ),
+        Err(Error::PunchTimeout)
     ));
-    let mut bytes = [0; 1201];
-    let (length, _) = socket.recv_from(&mut bytes).unwrap();
-    let h2 = bytes[..length].to_vec();
-    socket.send_to(initiator.hello(), address).unwrap();
-    assert!(matches!(
-        listener.accept(Duration::from_millis(150)),
-        Err(Error::Timeout)
-    ));
-    let (length, _) = socket.recv_from(&mut bytes).unwrap();
-    assert_eq!(bytes[..length], h2);
-    let finish = initiator.receive_hello(&h2).unwrap();
-    socket.send_to(finish.finish_packet(), address).unwrap();
-    let mut session = listener.accept(Duration::from_secs(2)).unwrap();
-    let (length, _) = socket.recv_from(&mut bytes).unwrap();
-    finish.complete(&bytes[..length]).unwrap();
-    session.close().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
 }

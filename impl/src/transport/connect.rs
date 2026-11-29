@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{deadline, receive, send, DirectSession, RETRIES_MS};
+use super::{
+    admission::{Authorize, Authorized, EnrollAccepted, EnrollRequest},
+    framing,
+    runtime::{self, RuntimeOwner},
+    session::Established,
+    tls, CancelHandle, DirectSession,
+};
 use crate::{
-    handshake::Initiator,
-    identity::random_id,
-    punch::{self, PunchContext},
+    identity::{device_id, hex, random_id},
     Error, Identity, Invitation, Result,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::task::JoinSet;
 
 impl DirectSession {
     pub fn connect(identity: Identity, invite: &str, timeout: Duration) -> Result<Self> {
@@ -21,11 +27,22 @@ impl DirectSession {
         timeout: Duration,
         expected_peer: Option<[u8; 32]>,
     ) -> Result<Self> {
+        Self::connect_cancellable(
+            identity,
+            invite,
+            timeout,
+            expected_peer,
+            CancelHandle::new(),
+        )
+    }
+    pub fn connect_cancellable(
+        identity: Identity,
+        invite: &str,
+        timeout: Duration,
+        expected_peer: Option<[u8; 32]>,
+        cancel: CancelHandle,
+    ) -> Result<Self> {
         let invite = Invitation::from_uri(invite)?;
-        if expected_peer.is_some_and(|key| key != invite.public_key()) {
-            return Err(Error::IdentityChanged);
-        }
-        let end = deadline(timeout)?;
         let address = invite
             .candidates()
             .first()
@@ -37,26 +54,27 @@ impl DirectSession {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
         let socket = UdpSocket::bind(SocketAddr::new(ip, 0))?;
-        let session = random_id()?;
-        let context = PunchContext::from_invitation(&invite, session, identity.public_key())?;
-        let candidates: Vec<_> = invite.candidates().iter().map(|c| c.address()).collect();
-        let peer = punch::probe(
-            &socket,
-            &context,
-            &candidates,
-            end.saturating_duration_since(Instant::now()),
-        )?;
-        Self::connect_socket(
+        let candidates = invite
+            .candidates()
+            .iter()
+            .map(|c| c.address())
+            .filter(|a| a.is_ipv4() == address.is_ipv4())
+            .take(4)
+            .collect();
+        connect(
             identity,
             invite,
             socket,
-            peer,
-            session,
-            end.saturating_duration_since(Instant::now()),
+            candidates,
+            random_id()?,
+            timeout,
             expected_peer,
+            cancel,
+            false,
         )
     }
-    // peer 必须来自邀请或已认证双向探测；握手仍验证邀请中的公钥。
+    // 候选地址不构成认证；标准 TLS 校验成功后才发送业务凭据。
+    #[allow(clippy::too_many_arguments)]
     pub fn connect_socket(
         identity: Identity,
         invite: Invitation,
@@ -66,55 +84,245 @@ impl DirectSession {
         timeout: Duration,
         expected_peer: Option<[u8; 32]>,
     ) -> Result<Self> {
-        if expected_peer.is_some_and(|key| key != invite.public_key()) {
-            return Err(Error::IdentityChanged);
-        }
-        invite.validate()?;
-        socket.set_nonblocking(false)?;
-        socket.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let end = deadline(timeout.min(Duration::from_secs(20)))?;
-        let initiator = Initiator::start(&identity, invite.clone(), session)?;
-        let h2 = flight(&socket, peer, initiator.hello(), end, &invite, |packet| {
-            initiator.validate_hello(packet).is_ok()
-        })?;
-        let finish = initiator.receive_hello(&h2)?;
-        let h4 = flight(
-            &socket,
+        Self::connect_socket_cancellable(
+            identity,
+            invite,
+            socket,
             peer,
-            finish.finish_packet(),
-            end,
-            &invite,
-            |packet| finish.verify_finish(packet).is_ok(),
-        )?;
-        let cipher = finish.complete(&h4)?;
-        Self::start(socket, peer, invite.public_key(), session, cipher, None)
+            session,
+            timeout,
+            expected_peer,
+            CancelHandle::new(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_socket_cancellable(
+        identity: Identity,
+        invite: Invitation,
+        socket: UdpSocket,
+        peer: SocketAddr,
+        session: [u8; 16],
+        timeout: Duration,
+        expected_peer: Option<[u8; 32]>,
+        cancel: CancelHandle,
+    ) -> Result<Self> {
+        connect(
+            identity,
+            invite,
+            socket,
+            vec![peer],
+            session,
+            timeout,
+            expected_peer,
+            cancel,
+            true,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_candidates_cancellable(
+        identity: Identity,
+        invite: Invitation,
+        socket: UdpSocket,
+        candidates: Vec<SocketAddr>,
+        session: [u8; 16],
+        timeout: Duration,
+        expected_peer: Option<[u8; 32]>,
+        cancel: CancelHandle,
+    ) -> Result<Self> {
+        connect(
+            identity,
+            invite,
+            socket,
+            candidates,
+            session,
+            timeout,
+            expected_peer,
+            cancel,
+            true,
+        )
     }
 }
-fn flight(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    outgoing: &[u8],
-    overall_end: Instant,
-    invite: &Invitation,
-    accept: impl Fn(&[u8]) -> bool,
-) -> Result<Vec<u8>> {
-    let start = Instant::now();
-    let end = (start + Duration::from_secs(10)).min(overall_end);
-    let mut retry = 0;
-    let mut buffer = [0; 1201];
-    while Instant::now() < end {
-        invite.validate()?;
-        if retry < RETRIES_MS.len() && start.elapsed() >= Duration::from_millis(RETRIES_MS[retry]) {
-            send(socket, peer, outgoing)?;
-            retry += 1;
-        }
-        match receive(socket, end, &mut buffer) {
-            Ok((length, source)) if source == peer && accept(&buffer[..length]) => {
-                return Ok(buffer[..length].to_vec())
+#[allow(clippy::too_many_arguments)]
+fn connect(
+    identity: Identity,
+    invite: Invitation,
+    socket: UdpSocket,
+    candidates: Vec<SocketAddr>,
+    session: [u8; 16],
+    timeout: Duration,
+    expected: Option<[u8; 32]>,
+    cancel: CancelHandle,
+    coordinated: bool,
+) -> Result<DirectSession> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    invite.validate()?;
+    if expected.is_some_and(|key| key != invite.public_key()) {
+        return Err(Error::IdentityChanged);
+    }
+    let family = socket.local_addr()?.is_ipv4();
+    if session == [0; 16]
+        || candidates.is_empty()
+        || candidates.len() > 4
+        || candidates
+            .iter()
+            .any(|a| !crate::invite::valid_address(*a) || a.is_ipv4() != family)
+    {
+        return Err(Error::InvalidInput);
+    }
+    let sender = if coordinated {
+        Some(socket.try_clone()?)
+    } else {
+        None
+    };
+    let budget = timeout.min(Duration::from_secs(20));
+    let (owner, mut ready) =
+        RuntimeOwner::spawn(socket, None, cancel.clone(), move |endpoint| async move {
+            let indications = crate::candidates::indications(sender, candidates.clone());
+            let operation = async {
+                tokio::time::timeout(
+                    budget,
+                    establish(endpoint, identity, invite, candidates, session),
+                )
+                .await
+                .map_err(|_| {
+                    if coordinated {
+                        Error::PunchTimeout
+                    } else {
+                        Error::HandshakeTimeout
+                    }
+                })?
+            };
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => result,
+                _ = indications => operation.await,
             }
-            Ok(_) | Err(Error::Timeout) => {}
-            Err(error) => return Err(error),
+        })?;
+    let parts = runtime::receive(&mut ready, budget + Duration::from_secs(1), &cancel)??;
+    Ok(DirectSession::new(parts, owner, cancel))
+}
+async fn select_path(
+    endpoint: &quinn::Endpoint,
+    config: quinn::ClientConfig,
+    candidates: &[SocketAddr],
+    name: &str,
+) -> Result<quinn::Connection> {
+    let mut attempts = JoinSet::new();
+    for address in candidates {
+        let connecting = endpoint
+            .connect_with(config.clone(), *address, name)
+            .map_err(|_| Error::InvalidInput)?;
+        attempts.spawn(connecting);
+    }
+    let mut failure = Error::HandshakeTimeout;
+    while let Some(result) = attempts.join_next().await {
+        match result {
+            Ok(Ok(connection)) => {
+                attempts.abort_all();
+                // 回收已完成的其他连接；只有获胜且已验证的路径可以提交凭据。
+                while let Some(other) = attempts.join_next().await {
+                    if let Ok(Ok(other)) = other {
+                        other.close(0u32.into(), b"alternate path");
+                    }
+                }
+                return Ok(connection);
+            }
+            Ok(Err(_)) => failure = Error::Authentication,
+            Err(_) => failure = Error::Unavailable,
         }
     }
-    Err(Error::HandshakeTimeout)
+    Err(failure)
+}
+async fn establish(
+    endpoint: quinn::Endpoint,
+    identity: Identity,
+    invite: Invitation,
+    candidates: Vec<SocketAddr>,
+    session: [u8; 16],
+) -> Result<Established> {
+    let trust = invite.peer_trust()?;
+    let enrollment = invite.auth_mode() == "enroll_then_mtls";
+    let first = select_path(
+        &endpoint,
+        tls::client(&identity, &trust, enrollment)?,
+        &candidates,
+        &trust.name,
+    )
+    .await?;
+    let mut registration = None;
+    let connection = if enrollment {
+        let (mut send, mut recv) = first.open_bi().await.map_err(|_| Error::Closed)?;
+        let request = EnrollRequest {
+            context_id: URL_SAFE_NO_PAD.encode(invite.context),
+            admission_secret: URL_SAFE_NO_PAD.encode(invite.secret.as_slice()),
+            client_identity_key: URL_SAFE_NO_PAD.encode(identity.public_key()),
+            client_root_der: identity.transport_identity()?.root_certificate_der,
+            request_id: URL_SAFE_NO_PAD.encode(random_id()?),
+        };
+        framing::write_json(&mut send, &request).await?;
+        let accepted: EnrollAccepted = framing::read_json(&mut recv)
+            .await
+            .map_err(|error| remote_error(&first, error))?;
+        if accepted.context_id != request.context_id
+            || accepted.request_id != request.request_id
+            || accepted.next_alpn != crate::PROTOCOL
+        {
+            return Err(Error::AuthorizationDenied);
+        }
+        let connection = endpoint
+            .connect_with(
+                tls::client(&identity, &trust, false)?,
+                first.remote_address(),
+                &trust.name,
+            )
+            .map_err(|_| Error::InvalidInput)?
+            .await
+            .map_err(|_| Error::Authentication)?;
+        registration = Some((first, send, recv));
+        connection
+    } else {
+        first
+    };
+    let (mut send, mut recv) = connection.open_bi().await.map_err(|_| Error::Closed)?;
+    let request = Authorize {
+        context_id: URL_SAFE_NO_PAD.encode(invite.context),
+        admission_secret: URL_SAFE_NO_PAD.encode(invite.secret.as_slice()),
+        session_id: URL_SAFE_NO_PAD.encode(session),
+        requested_features: vec!["diagnostic_echo".into()],
+    };
+    framing::write_json(&mut send, &request).await?;
+    let authorized: Authorized = framing::read_json(&mut recv)
+        .await
+        .map_err(|error| remote_error(&connection, error))?;
+    if authorized.session_id != request.session_id
+        || authorized.peer_device_id != hex(&device_id(&trust.public_key))
+        || authorized.granted_features != ["diagnostic_echo"]
+    {
+        return Err(Error::AuthorizationDenied);
+    }
+    if let Some((connection, _, _)) = registration {
+        connection.close(0u32.into(), b"enrolled");
+    }
+    Ok(Established {
+        connection,
+        send,
+        recv,
+        peer: trust.public_key,
+        session,
+    })
+}
+
+fn remote_error(connection: &quinn::Connection, fallback: Error) -> Error {
+    match connection.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(close)) => match close.reason.as_ref() {
+            b"invitation_used" => Error::InvitationUsed,
+            b"invitation_expired" => Error::InvitationExpired,
+            b"authorization_denied" => Error::AuthorizationDenied,
+            b"identity_changed" => Error::IdentityChanged,
+            _ => fallback,
+        },
+        _ => fallback,
+    }
 }

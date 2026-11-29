@@ -5,13 +5,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
 pub enum Error {
+    Cancelled,
+    InvitationUsed,
+    InvalidState,
+    AuthorizationDenied,
     InvalidInput,
     IdentityChanged,
     InvitationExpired,
     Authentication,
-    Replay,
     UnsupportedVersion,
-    UnsupportedSuite,
     UnsupportedMessage,
     UnsupportedEncryptedKey,
     MissingRequiredFeature,
@@ -33,13 +35,15 @@ pub enum Error {
 impl Error {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Cancelled => "cancelled",
+            Self::InvitationUsed => "invitation_used",
+            Self::InvalidState => "invalid_state",
+            Self::AuthorizationDenied => "authorization_denied",
             Self::InvalidInput | Self::DatagramTooLarge => "invalid_input",
             Self::IdentityChanged => "identity_changed",
             Self::InvitationExpired => "invitation_expired",
             Self::Authentication => "authentication_failed",
-            Self::Replay => "replay",
             Self::UnsupportedVersion => "unsupported_version",
-            Self::UnsupportedSuite => "unsupported_suite",
             Self::UnsupportedMessage => "unsupported",
             Self::UnsupportedEncryptedKey => "unsupported_encrypted_key",
             Self::MissingRequiredFeature => "missing_required_feature",

@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::{
+    session::{self, Established, SessionParts},
+    CancelHandle,
+};
+use crate::{Error, Result};
+use std::{
+    future::Future,
+    net::UdpSocket,
+    sync::{mpsc, Arc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc as queue;
+
+pub(crate) struct RuntimeOwner {
+    cancel: CancelHandle,
+    thread: Option<JoinHandle<()>>,
+    done: mpsc::Receiver<()>,
+}
+impl RuntimeOwner {
+    pub fn spawn<F, Fut>(
+        socket: UdpSocket,
+        server: Option<quinn::ServerConfig>,
+        cancel: CancelHandle,
+        operation: F,
+    ) -> Result<(Self, queue::Receiver<Result<SessionParts>>)>
+    where
+        F: FnOnce(quinn::Endpoint) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Established>> + Send + 'static,
+    {
+        socket.set_read_timeout(None)?;
+        socket.set_write_timeout(None)?;
+        socket.set_nonblocking(true)?;
+        let (ready, receiver) = queue::channel(1);
+        let (done_tx, done) = mpsc::sync_channel(1);
+        let signal = cancel.clone();
+        let thread = thread::Builder::new()
+            .name("ornova-quic".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match runtime {
+                    Ok(runtime) => {
+                        runtime.block_on(async {
+                            let mut endpoint_config = quinn::EndpointConfig::default();
+                            endpoint_config.supported_versions(vec![1]);
+                            let endpoint = match quinn::Endpoint::new(
+                                endpoint_config,
+                                server,
+                                socket,
+                                Arc::new(quinn::TokioRuntime),
+                            ) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    let _ = ready.send(Err(error.into())).await;
+                                    return;
+                                }
+                            };
+                            let result = tokio::select! {
+                                biased;
+                                _ = signal.cancelled() => Err(Error::Cancelled),
+                                value = operation(endpoint.clone()) => value,
+                            };
+                            match result {
+                                Ok(established) => {
+                                    let (parts, commands, events) =
+                                        session::channels(&established, &endpoint);
+                                    if ready.send(Ok(parts)).await.is_ok() {
+                                        tokio::select! {
+                                            biased;
+                                            _ = signal.cancelled() => {},
+                                            _ = session::serve(established, commands, events) => {},
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = ready.send(Err(error)).await;
+                                }
+                            }
+                            endpoint.close(0u32.into(), b"closed");
+                            // 排空仅用于尽力发送标准关闭通知，永远不无限等待。
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(150),
+                                endpoint.wait_idle(),
+                            )
+                            .await;
+                        });
+                        runtime.shutdown_timeout(Duration::from_millis(100));
+                    }
+                    Err(error) => {
+                        let _ = ready.try_send(Err(error.into()));
+                    }
+                }
+                let _ = done_tx.send(());
+            })?;
+        Ok((
+            Self {
+                cancel,
+                thread: Some(thread),
+                done,
+            },
+            receiver,
+        ))
+    }
+    pub fn stop(&mut self) {
+        self.cancel.cancel();
+        if let Some(thread) = self.thread.take() {
+            if self.done.recv_timeout(Duration::from_millis(800)).is_ok() || thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+impl Drop for RuntimeOwner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(crate) fn receive<T>(
+    receiver: &mut queue::Receiver<T>,
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> Result<T> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(Error::InvalidInput)?;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match receiver.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(queue::error::TryRecvError::Disconnected) => return Err(Error::Closed),
+            Err(queue::error::TryRecvError::Empty) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(2)));
+    }
+}

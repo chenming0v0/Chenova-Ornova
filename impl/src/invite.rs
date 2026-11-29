@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::{
-    identity::{device_id, random, random_id},
-    Error, Identity, Result,
+    identity::{device_id, hex, random, random_id},
+    DeviceTransportIdentity, Error, Identity, PeerTrust, Result,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::VerifyingKey;
@@ -12,7 +12,7 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const PREFIX: &str = "ornova://invite/v0#";
+const PREFIX: &str = "ornova://invite/v1#";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,9 +39,12 @@ struct Document {
     admission_secret: String,
     expires_at: u64,
     candidates: Vec<Candidate>,
-    versions: Vec<[u8; 2]>,
-    suites: Vec<u16>,
-    granted_features: u32,
+    transport_profile: String,
+    auth_mode: String,
+    root_certificate_der: String,
+    root_certificate_sha256: String,
+    server_name: String,
+    granted_features: Vec<String>,
 }
 impl Drop for Document {
     fn drop(&mut self) {
@@ -51,6 +54,8 @@ impl Drop for Document {
 
 #[derive(Clone)]
 pub struct Invitation {
+    pub(crate) transport: DeviceTransportIdentity,
+    pub(crate) auth_mode: String,
     pub(crate) context: [u8; 16],
     pub(crate) responder: [u8; 32],
     pub(crate) secret: Zeroizing<[u8; 32]>,
@@ -63,6 +68,8 @@ impl Invitation {
             return Err(Error::InvalidInput);
         }
         let invite = Self {
+            transport: identity.transport_identity()?,
+            auth_mode: "enroll_then_mtls".into(),
             context: random_id()?,
             responder: identity.public_key(),
             secret: Zeroizing::new(random()?),
@@ -80,8 +87,11 @@ impl Invitation {
         Ok(invite)
     }
     pub fn from_uri(uri: &str) -> Result<Self> {
-        if uri.len() > 4096 {
+        if uri.len() > 24 * 1024 {
             return Err(Error::InvalidInput);
+        }
+        if uri.starts_with("ornova://invite/v0#") {
+            return Err(Error::UnsupportedVersion);
         }
         let encoded = uri.strip_prefix(PREFIX).ok_or(Error::InvalidInput)?;
         let bytes = Zeroizing::new(
@@ -93,31 +103,46 @@ impl Invitation {
         Self::from_json(text)
     }
     pub fn from_json(json: &str) -> Result<Self> {
-        if json.len() > 3072 {
+        if json.len() > 16 * 1024 {
             return Err(Error::InvalidInput);
         }
-        // 派生结构体反序列化拒绝重复字段，不经过会覆盖重复键的 Value。
-        let doc: Document = serde_json::from_str(json).map_err(|_| Error::InvalidInput)?;
-        if doc.schema != "ornova.invite.v0" || doc.mode != "direct" {
-            return Err(Error::InvalidInput);
+        // 先识别历史版本；正式结构仍直接反序列化，拒绝重复字段。
+        #[derive(Deserialize)]
+        struct Version {
+            schema: String,
         }
-        if doc.versions != [[0, 1]] {
+        let version: Version = serde_json::from_str(json).map_err(|_| Error::InvalidInput)?;
+        if version.schema != "ornova.invite.v1" {
             return Err(Error::UnsupportedVersion);
         }
-        if doc.suites != [1] {
-            return Err(Error::UnsupportedSuite);
+        let doc: Document = serde_json::from_str(json).map_err(|_| Error::InvalidInput)?;
+        if doc.mode != "direct" {
+            return Err(Error::InvalidInput);
         }
-        if doc.granted_features != 1 {
+        if doc.transport_profile != crate::transport::PROFILE {
+            return Err(Error::UnsupportedVersion);
+        }
+        if !matches!(doc.auth_mode.as_str(), "enroll_then_mtls" | "mtls") {
+            return Err(Error::InvalidInput);
+        }
+        if doc.granted_features != ["diagnostic_echo"] {
             return Err(Error::MissingRequiredFeature);
         }
         let invite = Self {
+            transport: DeviceTransportIdentity {
+                profile: doc.transport_profile.clone(),
+                root_certificate_der: doc.root_certificate_der.clone(),
+                root_certificate_sha256: doc.root_certificate_sha256.clone(),
+                server_name: doc.server_name.clone(),
+            },
+            auth_mode: doc.auth_mode.clone(),
             context: decode_array(&doc.context_id)?,
             responder: decode_array(&doc.ed25519_public_key)?,
             secret: Zeroizing::new(decode_array(&doc.admission_secret)?),
             expires_at: doc.expires_at,
             candidates: doc.candidates.clone(),
         };
-        if decode_array::<32>(&doc.responder_device_id)? != device_id(&invite.responder) {
+        if doc.responder_device_id != hex(&device_id(&invite.responder)) {
             return Err(Error::IdentityChanged);
         }
         invite.validate()?;
@@ -126,27 +151,39 @@ impl Invitation {
     pub fn to_json(&self) -> Result<String> {
         self.validate()?;
         let doc = Document {
-            schema: "ornova.invite.v0".into(),
+            schema: "ornova.invite.v1".into(),
             mode: "direct".into(),
             context_id: URL_SAFE_NO_PAD.encode(self.context),
-            responder_device_id: URL_SAFE_NO_PAD.encode(device_id(&self.responder)),
+            responder_device_id: hex(&device_id(&self.responder)),
             ed25519_public_key: URL_SAFE_NO_PAD.encode(self.responder),
             admission_secret: URL_SAFE_NO_PAD.encode(self.secret.as_slice()),
             expires_at: self.expires_at,
             candidates: self.candidates.clone(),
-            versions: vec![[0, 1]],
-            suites: vec![1],
-            granted_features: 1,
+            transport_profile: self.transport.profile.clone(),
+            auth_mode: self.auth_mode.clone(),
+            root_certificate_der: self.transport.root_certificate_der.clone(),
+            root_certificate_sha256: self.transport.root_certificate_sha256.clone(),
+            server_name: self.transport.server_name.clone(),
+            granted_features: vec!["diagnostic_echo".into()],
         };
         serde_json::to_string(&doc).map_err(|_| Error::InvalidInput)
     }
     pub fn to_uri(&self) -> Result<String> {
         let json = Zeroizing::new(self.to_json()?);
         let uri = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(json.as_bytes()));
-        if uri.len() > 4096 {
+        if uri.len() > 24 * 1024 {
             return Err(Error::InvalidInput);
         }
         Ok(uri)
+    }
+    pub fn transport_identity(&self) -> &DeviceTransportIdentity {
+        &self.transport
+    }
+    pub fn auth_mode(&self) -> &str {
+        &self.auth_mode
+    }
+    pub(crate) fn peer_trust(&self) -> Result<PeerTrust> {
+        self.transport.peer_trust(self.responder)
     }
     pub fn expires_at(&self) -> u64 {
         self.expires_at
@@ -171,6 +208,7 @@ impl Invitation {
         {
             return Err(Error::InvalidInput);
         }
+        self.peer_trust()?;
         VerifyingKey::from_bytes(&self.responder).map_err(|_| Error::InvalidInput)?;
         for (index, candidate) in self.candidates.iter().enumerate() {
             if !matches!(candidate.kind.as_str(), "host" | "srflx")
@@ -217,7 +255,7 @@ pub fn unix_time() -> Result<u64> {
         .map(|d| d.as_secs())
         .map_err(|_| Error::Unavailable)
 }
-fn decode_array<const N: usize>(text: &str) -> Result<[u8; N]> {
+pub(crate) fn decode_array<const N: usize>(text: &str) -> Result<[u8; N]> {
     let decoded = Zeroizing::new(
         URL_SAFE_NO_PAD
             .decode(text)

@@ -47,7 +47,9 @@ def main():
         tar.add(config, arcname=f"{prefix}/.cargo/config.toml")
     metadata = {
         "version": VERSION,
-        "protocol": "ornova/0.1",
+        "protocol": "ornova/0.2",
+        "transport": "quic-v1",
+        "transport_profile": "quic-v1-x509/1",
         "target": args.target,
         "commit": os.environ["GITHUB_SHA"],
         "run_id": os.environ["GITHUB_RUN_ID"],

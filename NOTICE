@@ -7,8 +7,13 @@ Copyright (c) Chenova-Ornova contributors
 若通过网络向用户提供修改版本服务，须按 AGPL 第13节提供相应源码。
 
 主要依赖许可证（完整传递依赖见 Cargo.lock；分发附带 cargo-vendor 源码及许可证）：
-- ed25519-dalek / curve25519-dalek / x25519-dalek：BSD-3-Clause
-- RustCrypto（chacha20poly1305、hkdf、hmac、sha2、zeroize 等）：MIT OR Apache-2.0
+- ed25519-dalek / curve25519-dalek：BSD-3-Clause
+- sha2 / zeroize：MIT OR Apache-2.0
 - rand_core / getrandom / base64 / serde / serde_json / crc32fast：MIT OR Apache-2.0
 
-此版本提供认证 UDP 诊断通道。媒体、输入控制、中继与 Tailscale 尚未实现。
+- Quinn / rustls：MIT OR Apache-2.0
+- rcgen：MIT OR Apache-2.0
+- ring：MIT AND ISC AND OpenSSL（具体文件见随包许可）
+- x509-parser / time / Tokio：见随包依赖源码的原始许可证
+
+此版本提供标准 QUIC/TLS 双向认证诊断通道。媒体、输入控制、中继与 Tailscale 尚未实现。

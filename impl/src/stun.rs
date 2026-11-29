@@ -34,6 +34,9 @@ fn fingerprint(mut packet: Vec<u8>) -> Vec<u8> {
     attribute(&mut packet, FINGERPRINT, &crc.to_be_bytes());
     packet
 }
+pub fn encode_binding_indication(transaction_id: [u8; 12]) -> Vec<u8> {
+    fingerprint(header(0x0011, transaction_id))
+}
 pub fn encode_binding_request(transaction_id: [u8; 12]) -> Vec<u8> {
     fingerprint(header(0x0001, transaction_id))
 }
@@ -235,7 +238,7 @@ fn discover_inner(socket: &UdpSocket, server: SocketAddr, budget: Duration) -> R
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(error) if crate::wire::discard_receive_error(&error) => continue,
+            Err(error) if crate::io::discard_receive_error(&error) => continue,
             Err(error) => return Err(error.into()),
         }
     }

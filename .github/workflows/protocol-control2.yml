@@ -52,23 +52,115 @@ jobs:
             cargo metadata --locked --format-version 1 > /dev/null
           else
             cargo generate-lockfile
+            cargo update -p quinn-proto --precise 0.11.19
+            cargo update -p quinn-udp --precise 0.5.16
+            cargo update -p rustls-webpki --precise 0.103.17
+            cargo update -p ring --precise 0.17.14
           fi
+      - name: Record exact dependency graph
+        run: |
+          python scripts/check_transport.py --lock
+          cargo metadata --locked --format-version 1 > metadata.json
+          cargo tree --locked -e features > dependency-features.txt
       - uses: actions/upload-artifact@v4
         with:
           name: ornova-control2-cargo-lock
-          path: Cargo.lock
+          path: |
+            Cargo.lock
+            metadata.json
+            dependency-features.txt
           if-no-files-found: error
           retention-days: 30
 
-  build:
+  linux:
     needs: [branch-policy, lock]
     strategy:
-      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             native: true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: .
+      - name: Install fixed Rust and target
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+      - name: Configure Android NDK
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$ndk_bin/aarch64-linux-android24-clang"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+      - name: Check formatting and Python syntax
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          python scripts/check_transport.py
+      - name: Tests
+        if: matrix.native
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --all-targets --target ${{ matrix.target }} 2>&1 | tee transport-tests.log
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Build libraries and diagnostic CLI
+        shell: bash
+        run: cargo build --locked --release --workspace --lib --bins --target ${{ matrix.target }}
+      - name: Two independent CLI processes
+        if: matrix.native
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/release/ornova"
+          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          python scripts/pair_smoke.py --binary "$binary" | tee cli-smoke.log
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.native
+        with:
+          name: ornova-validation-${{ matrix.target }}
+          path: |
+            transport-tests.log
+            cli-smoke.log
+            Cargo.lock
+            metadata.json
+            dependency-features.txt
+          if-no-files-found: error
+      - name: Vendor dependency source and licenses
+        shell: bash
+        run: cargo vendor --locked vendor > vendor-config.toml
+      - name: Package platform distribution
+        shell: bash
+        run: python scripts/package_dist.py --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  build:
+    needs: [branch-policy, lock, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
             native: true
@@ -106,13 +198,13 @@ jobs:
         shell: bash
         run: |
           cargo fmt --all --check
-          python -m py_compile scripts/pair_smoke.py scripts/package_dist.py scripts/reference_vectors.py
-          python -m pip install cryptography==46.0.3
-          python scripts/reference_vectors.py --check
+          python scripts/check_transport.py
       - name: Tests
         if: matrix.native
         shell: bash
-        run: cargo test --locked --workspace --all-targets --target ${{ matrix.target }}
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --all-targets --target ${{ matrix.target }} 2>&1 | tee transport-tests.log
       - name: Clippy
         shell: bash
         run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
@@ -125,7 +217,18 @@ jobs:
         run: |
           binary="target/${{ matrix.target }}/release/ornova"
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
-          python scripts/pair_smoke.py --binary "$binary"
+          python scripts/pair_smoke.py --binary "$binary" | tee cli-smoke.log
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.native
+        with:
+          name: ornova-validation-${{ matrix.target }}
+          path: |
+            transport-tests.log
+            cli-smoke.log
+            Cargo.lock
+            metadata.json
+            dependency-features.txt
+          if-no-files-found: error
       - name: Vendor dependency source and licenses
         shell: bash
         run: cargo vendor --locked vendor > vendor-config.toml
