@@ -16,18 +16,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: 打包 crate
         run: |
-          cd impl
-          cargo package --allow-dirty --no-verify
+          cargo package -p ornova --allow-dirty --no-verify
           sha256sum target/package/*.crate > SHA256SUMS
       - name: 打包规格文档
         run: |
           tar czf ornova-spec-${GITHUB_REF_NAME}.tar.gz spec
-          sha256sum ornova-spec-${GITHUB_REF_NAME}.tar.gz >> impl/SHA256SUMS
+          sha256sum ornova-spec-${GITHUB_REF_NAME}.tar.gz >> SHA256SUMS
       - name: 上传 Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            impl/target/package/*.crate
-            impl/SHA256SUMS
+            target/package/*.crate
+            SHA256SUMS
             ornova-spec-*.tar.gz
           generate_release_notes: true
