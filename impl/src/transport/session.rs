@@ -129,15 +129,14 @@ impl DirectSession {
         self.owner.stop()
     }
 }
-pub(crate) fn channels(
-    established: &Established,
-    endpoint: &quinn::Endpoint,
-) -> (
+type SessionChannels = (
     SessionParts,
     mpsc::Receiver<Command>,
     mpsc::Sender<Result<Vec<u8>>>,
     Option<media_driver::Driver>,
-) {
+);
+
+pub(crate) fn channels(established: &Established, endpoint: &quinn::Endpoint) -> SessionChannels {
     let (commands, receiver) = mpsc::channel(8);
     let (events, incoming) = mpsc::channel(64);
     let (media, driver) = if established.grant == Grant::MediaSession {
