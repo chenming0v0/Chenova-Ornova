@@ -35,25 +35,30 @@
 
 ## 3. 信令 API 错误码
 
+与 `Chenova-Onexus/api/openapi.yaml` 的 `ErrorResponse.error.code` 枚举一致：
+
 | HTTP | code | 含义 |
 |---|---|---|
-| 400 | BAD_REQUEST | JSON 结构或字段非法 |
-| 401 | TICKET_INVALID | 票据不存在/格式错误 |
-| 401 | TICKET_EXPIRED | 票据过期（默认 600s） |
-| 404 | DEVICE_NOT_FOUND | 目标设备未注册 |
-| 409 | DEVICE_EXISTS | 注册冲突（同 ID 不同公钥） |
-| 413 | TOO_MANY_CANDIDATES | 候选地址超过 8 个 |
-| 429 | RATE_LIMITED | 触发限频，`Retry-After` 给秒数 |
+| 400 | INVALID_REQUEST | JSON 结构/字段非法（含候选超过 16 个） |
+| 401 | UNAUTHORIZED | 票据缺失、格式错误或过期（TTL 300 秒） |
+| 403 | FORBIDDEN | 设备黑名单 / 无权限 |
+| 404 | NOT_FOUND | 资源不存在（账号接口） |
+| 409 | VERSION_MISMATCH | 协议版本不兼容 |
+| 409 | USERNAME_TAKEN | 用户名已存在（账号接口） |
+| 409 | DEVICE_ALREADY_BOUND | 设备已绑定其他账号（账号接口） |
+| 429 | RATE_LIMITED | 触发限频，`retry_after` / `Retry-After` 给秒数 |
 | 500 | INTERNAL | 服务端内部错误 |
 
 错误体：
 
 ```json
-{ "error": { "code": "TICKET_EXPIRED", "message": "票据已过期" } }
+{ "error": { "code": "UNAUTHORIZED", "message": "票据已过期" } }
 ```
+
+`retry_after` 仅在 `RATE_LIMITED` 时出现（单位秒）。
 
 ## 4. 客户端处理约定
 
-- 4xx：不自动重试（除 429，按 `Retry-After` 退避一次）；
+- 4xx：不自动重试（除 429，按 `retry_after` 退避一次）；
 - 5xx：指数退避重试，最多 3 次；
 - 网络层失败：按打洞/连接阶段分别处理，超时即判失败（无中继兜底）。

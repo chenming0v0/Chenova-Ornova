@@ -34,5 +34,11 @@ pub const DISCOVERY_PORT: u16 = 47832;
 /// 局域网发现广播间隔
 pub const DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// 信令：单设备候选地址上限（与 openapi `maxItems` 一致）
+pub const MAX_CANDIDATES: usize = 16;
+
+/// 信令：注册票据有效期（秒）
+pub const TICKET_TTL_SECS: u64 = 300;
+
 /// 空 AEAD 附加数据长度（报文头）
 pub const HEADER_LEN: usize = 12;

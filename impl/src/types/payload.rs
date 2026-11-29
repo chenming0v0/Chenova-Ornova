@@ -111,7 +111,24 @@ pub struct BeaconAck {
     pub port: u16,
 }
 
-/// 信令：注册请求
+/// 信令：候选地址类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateType {
+    Srflx,
+    Local,
+}
+
+/// 信令：候选地址（对象形式，见 openapi `Candidate`）
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Candidate {
+    #[serde(rename = "type")]
+    pub candidate_type: CandidateType,
+    pub ip: String,
+    pub port: u16,
+}
+
+/// 信令：注册请求（票据走 `Authorization: Bearer`，不在请求体）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RegisterRequest {
     pub device_id: String,
@@ -133,41 +150,63 @@ pub struct RegisterResponse {
 /// 信令：寻址请求
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AddressRequest {
-    pub ticket: String,
     pub target_device_id: String,
 }
 
-/// 信令：设备信息
+/// 信令：对端设备信息（离线时 `online=false` 且候选为空）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct DeviceInfo {
+pub struct PeerInfo {
     pub device_id: String,
     pub ed25519_pub: String,
-    pub candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub online: bool,
+    pub candidates: Vec<Candidate>,
 }
 
 /// 信令：寻址响应
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AddressResponse {
-    pub target: DeviceInfo,
+    pub target: PeerInfo,
 }
 
-/// 信令：候选地址上报
+/// 信令：候选地址上报请求
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CandidateRequest {
-    pub ticket: String,
-    pub candidates: Vec<String>,
+pub struct CandidatesRequest {
+    pub candidates: Vec<Candidate>,
+}
+
+/// 信令：候选地址上报响应（对端已就绪的候选，可能为空数组）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CandidatesResponse {
+    pub peer_candidates: Vec<Candidate>,
 }
 
 /// 信令：会话登记
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionRequest {
-    pub ticket: String,
-    pub peer_device_id: String,
-    pub session_id: String,
+    pub target_device_id: String,
+    pub local_candidates: Vec<Candidate>,
 }
 
 /// 信令：会话登记响应
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionResponse {
-    pub ok: bool,
+    pub session_id: String,
+    pub expires_in: u64,
+}
+
+/// 信令：统一错误体
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ErrorResponse {
+    pub error: ErrorBody,
+}
+
+/// 信令：错误详情
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ErrorBody {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
 }

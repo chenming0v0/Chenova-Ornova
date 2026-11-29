@@ -6,7 +6,8 @@ pub mod payload;
 
 pub use header::{MsgType, PacketHeader};
 pub use payload::{
-    AddressRequest, AddressResponse, BeaconAck, ByePayload, ByeReason, CandidateRequest,
-    DeviceInfo, HelloAckPayload, HelloPayload, KxConfirmPayload, KxPayload, RegisterRequest,
-    RegisterResponse, SessionRequest, SessionResponse,
+    AddressRequest, AddressResponse, BeaconAck, ByePayload, ByeReason, Candidate, CandidateType,
+    CandidatesRequest, CandidatesResponse, ErrorBody, ErrorResponse, HelloAckPayload, HelloPayload,
+    KxConfirmPayload, KxPayload, PeerInfo, RegisterRequest, RegisterResponse, SessionRequest,
+    SessionResponse,
 };
