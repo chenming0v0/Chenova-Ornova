@@ -167,13 +167,15 @@ pub(crate) fn receive_two<T>(
     let waker = Waker::from(Arc::new(WaitingThread(thread::current())));
     let mut context = Context::from_waker(&waker);
     loop {
-        if cancel.is_cancelled() || operation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         match receiver.poll_recv(&mut context) {
             Poll::Ready(Some(value)) => return Ok(value),
             Poll::Ready(None) => return Err(Error::Closed),
             Poll::Pending => {}
+        }
+        // 先交付已排队的操作终态；owner 在发送终态后会取消运行时，
+        // 若先看取消标志会把 HandshakeTimeout 等真实错误误报成 Cancelled。
+        if cancel.is_cancelled() || operation.is_cancelled() {
+            return Err(Error::Cancelled);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
