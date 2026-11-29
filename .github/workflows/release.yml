@@ -17,7 +17,7 @@ jobs:
       - name: 打包 crate
         run: |
           cargo package -p ornova --allow-dirty --no-verify
-          sha256sum target/package/*.crate > SHA256SUMS
+          (cd target/package && sha256sum *.crate) > SHA256SUMS
       - name: 打包规格文档
         run: |
           tar czf ornova-spec-${GITHUB_REF_NAME}.tar.gz spec
