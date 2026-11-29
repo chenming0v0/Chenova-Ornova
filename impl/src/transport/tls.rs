@@ -98,11 +98,16 @@ fn transport(media: bool) -> Arc<quinn::TransportConfig> {
         config.max_concurrent_bidi_streams(17u32.into());
         config.receive_window(1_048_576u32.into());
         config.send_window(1_048_576);
-        config.datagram_receive_buffer_size(Some(64 * 1200));
-        config.datagram_send_buffer_size(64 * 1200);
+        config.datagram_receive_buffer_size(Some(64 * super::media::MEDIA_DATAGRAM_CAP));
+        config.datagram_send_buffer_size(64 * super::media::MEDIA_DATAGRAM_CAP);
         config.initial_mtu(1200);
         config.min_mtu(1200);
-        config.mtu_discovery_config(None);
+        // 1452是IPv6普通1500路径的UDP载荷；只有探测确认后才能使用。
+        let mut discovery = quinn::MtuDiscoveryConfig::default();
+        discovery.upper_bound(super::media::MEDIA_DATAGRAM_CAP as u16);
+        // 1400字节上游包加10字节封套接近边界，不能提前20字节停止探测。
+        discovery.minimum_change(1);
+        config.mtu_discovery_config(Some(discovery));
     }
     Arc::new(config)
 }

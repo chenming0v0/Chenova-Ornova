@@ -124,8 +124,16 @@ fn both_auth_modes_parallel_streams_fin_and_reverse_open() {
 #[test]
 fn datagram_boundaries_mtu_and_close_wake_waiters() {
     let (host, client) = pair(false);
-    let max = client.max_datagram_size().unwrap();
-    assert!((1024..=1200).contains(&max));
+    // 等默认路径探测完成后再测max+1，避免探测期间上界上升造成竞态。
+    let deadline = Instant::now() + BUDGET;
+    let max = loop {
+        let max = client.max_datagram_size().unwrap();
+        if max == 1414 {
+            break max;
+        }
+        assert!(Instant::now() < deadline, "PMTU未到达默认1452路径: {max}");
+        thread::sleep(Duration::from_millis(10));
+    };
     let mut packets = host.take_datagrams().unwrap();
     assert!(matches!(host.take_datagrams(), Err(Error::InvalidState)));
     for len in [0, 1, 10, 1024, max] {
