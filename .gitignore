@@ -1,5 +1,14 @@
-# Rust
-target/
+# Rust / CI
+/target/
+/dist/
+/vendor/
+/vendor-config.toml
+__pycache__/
+*.pyc
+
+# 本地身份与邀请
+*.pem
+*.ornova-invite
 
 # IDE
 .idea/

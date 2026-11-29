@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Ornova control2
+
+on:
+  push:
+    branches: [dev2, main2]
+  pull_request:
+    branches: [main2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ornova-control2-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  branch-policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate PR source
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            test "$HEAD_REF" = dev2
+            test "$HEAD_REPOSITORY" = "$REPOSITORY"
+          fi
+
+  lock:
+    needs: branch-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install fixed Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Resolve or verify lockfile
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo metadata --locked --format-version 1 > /dev/null
+          else
+            cargo generate-lockfile
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 30
+
+  build:
+    needs: [branch-policy, lock]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            native: true
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            native: true
+          - runner: ubuntu-24.04
+            target: aarch64-linux-android
+            native: false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: .
+      - name: Install fixed Rust and target
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+      - name: Configure Android NDK
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$ndk_bin/aarch64-linux-android24-clang"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+      - name: Check formatting and Python syntax
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          python -m py_compile scripts/pair_smoke.py scripts/package_dist.py scripts/reference_vectors.py
+          python -m pip install cryptography==46.0.3
+          python scripts/reference_vectors.py --check
+      - name: Tests
+        if: matrix.native
+        shell: bash
+        run: cargo test --locked --workspace --all-targets --target ${{ matrix.target }}
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Build libraries and diagnostic CLI
+        shell: bash
+        run: cargo build --locked --release --workspace --lib --bins --target ${{ matrix.target }}
+      - name: Two independent CLI processes
+        if: matrix.native
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/release/ornova"
+          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          python scripts/pair_smoke.py --binary "$binary"
+      - name: Vendor dependency source and licenses
+        shell: bash
+        run: cargo vendor --locked vendor > vendor-config.toml
+      - name: Package platform distribution
+        shell: bash
+        run: python scripts/package_dist.py --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
