@@ -18,7 +18,7 @@ path = "src/bin/ornova.rs"
 [dependencies]
 turn = "=0.17.3"
 webrtc-util = "=0.17.3"
-async-trait = "=0.1.89"
+async-trait = "=0.1.92"
 # 上游debug可输出原始STUN响应，发布和调试构建均禁用debug/trace。
 log = { version = "=0.4.35", features = ["max_level_info", "release_max_level_info"] }
 base64 = "=0.22.1"
