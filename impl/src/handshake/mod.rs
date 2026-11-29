@@ -115,10 +115,6 @@ impl HandshakeSession {
 
     /// 喂入收到的报文并推进状态机
     pub fn on_packet(&mut self, packet: &Packet) -> Result<Option<Packet>> {
-        if self.state.is_terminal() {
-            return Err(Error::State("握手已终止"));
-        }
-
         if packet.header.msg_type == MsgType::Bye {
             let bye = decode_bye(&packet.payload)?;
             self.state = HandshakeState::Failed(bye.reason);
@@ -127,12 +123,30 @@ impl HandshakeSession {
 
         match (self.role, self.state, packet.header.msg_type) {
             (Role::Responder, HandshakeState::Idle, MsgType::Hello) => self.on_hello(packet),
+            (Role::Responder, HandshakeState::HelloAcked, MsgType::Hello) => {
+                // HELLO 重传（HELLO_ACK 丢失）：校验同一身份后重发上一条 ACK
+                self.check_hello_retransmit(packet)?;
+                Ok(self.last_packet.clone())
+            }
             (Role::Initiator, HandshakeState::HelloSent, MsgType::HelloAck) => {
                 self.on_hello_ack(packet)
             }
+            (Role::Initiator, HandshakeState::KxSent, MsgType::HelloAck) => {
+                // HELLO_ACK 重传（KX 丢失）：校验同一轮协商后重发上一条 KX
+                self.check_hello_ack_retransmit(packet)?;
+                Ok(self.last_packet.clone())
+            }
             (Role::Responder, HandshakeState::HelloAcked, MsgType::Kx) => self.on_kx(packet),
+            (Role::Responder, HandshakeState::Established, MsgType::Kx) => {
+                // KX 重传（KX_CONFIRM 丢失）：不重复派生密钥，重发上一条 KX_CONFIRM
+                Ok(self.last_packet.clone())
+            }
             (Role::Initiator, HandshakeState::KxSent, MsgType::KxConfirm) => {
                 self.on_kx_confirm(packet)
+            }
+            (Role::Initiator, HandshakeState::Established, MsgType::KxConfirm) => {
+                // 重复的 KX_CONFIRM：会话已建立，忽略
+                Ok(None)
             }
             _ => Err(Error::State("当前状态不接受该报文")),
         }
@@ -157,6 +171,24 @@ impl HandshakeSession {
         Ok(Some(
             self.build(MsgType::Bye, encode_bye(&ByePayload { reason }))?,
         ))
+    }
+
+    /// 重传 HELLO 的合法性：必须与本轮已记录的对端身份一致
+    fn check_hello_retransmit(&self, packet: &Packet) -> Result<()> {
+        let hello = decode_hello(&packet.payload)?;
+        if Some(hello.identity_pub) != self.peer_public {
+            return Err(Error::BadPayload("重传 HELLO 的对端身份与首包不一致"));
+        }
+        Ok(())
+    }
+
+    /// 重传 HELLO_ACK 的合法性：协商版本与对端身份必须与本轮一致
+    fn check_hello_ack_retransmit(&self, packet: &Packet) -> Result<()> {
+        let ack = decode_hello_ack(&packet.payload)?;
+        if ack.agreed_version != self.agreed_version || Some(ack.identity_pub) != self.peer_public {
+            return Err(Error::BadPayload("重传 HELLO_ACK 与本轮协商结果不一致"));
+        }
+        Ok(())
     }
 
     fn on_hello(&mut self, packet: &Packet) -> Result<Option<Packet>> {
@@ -319,9 +351,17 @@ mod tests {
     fn out_of_order_packet_rejected() {
         let (mut initiator, mut responder) = pair();
         let hello = initiator.start().unwrap().unwrap();
-        let ack = responder.on_packet(&hello).unwrap().unwrap();
-        let _ = ack;
-        assert!(responder.on_packet(&hello).is_err());
+        responder.on_packet(&hello).unwrap();
+
+        // Responder 在 HelloAcked 下收到 KX_CONFIRM 属乱序，应拒绝
+        let stray_confirm = Packet::new(MsgType::KxConfirm, 0, vec![0u8; 96]).unwrap();
+        assert!(responder.on_packet(&stray_confirm).is_err());
+
+        // Initiator 在 HelloSent 下收到 DATA 也属乱序
+        let (mut initiator2, _) = pair();
+        initiator2.start().unwrap();
+        let stray_data = Packet::new(MsgType::Data, 0, vec![1, 2, 3]).unwrap();
+        assert!(initiator2.on_packet(&stray_data).is_err());
     }
 
     #[test]
@@ -342,5 +382,55 @@ mod tests {
             initiator.state(),
             HandshakeState::Failed(ByeReason::Shutdown)
         ));
+    }
+
+    #[test]
+    fn duplicate_hello_ack_resends_kx() {
+        let (mut initiator, mut responder) = pair();
+        let hello = initiator.start().unwrap().unwrap();
+        let ack = responder.on_packet(&hello).unwrap().unwrap();
+        let kx = initiator.on_packet(&ack).unwrap().unwrap();
+
+        // ACK 重传：initiator 仍处 KxSent，应原样重发 KX 且状态不变
+        let resent = initiator.on_packet(&ack).unwrap().unwrap();
+        assert_eq!(resent, kx);
+        assert_eq!(initiator.state(), HandshakeState::KxSent);
+
+        // 握手仍可正常完成
+        let confirm = responder.on_packet(&resent).unwrap().unwrap();
+        initiator.on_packet(&confirm).unwrap();
+        assert!(initiator.state().is_established());
+        assert!(responder.state().is_established());
+    }
+
+    #[test]
+    fn duplicate_hello_resends_ack() {
+        let (mut initiator, mut responder) = pair();
+        let hello = initiator.start().unwrap().unwrap();
+        let ack = responder.on_packet(&hello).unwrap().unwrap();
+
+        let resent = responder.on_packet(&hello).unwrap().unwrap();
+        assert_eq!(resent, ack);
+        assert_eq!(responder.state(), HandshakeState::HelloAcked);
+
+        let kx = initiator.on_packet(&resent).unwrap().unwrap();
+        let confirm = responder.on_packet(&kx).unwrap().unwrap();
+        initiator.on_packet(&confirm).unwrap();
+        assert!(initiator.state().is_established());
+    }
+
+    #[test]
+    fn duplicate_kx_resends_kx_confirm() {
+        let (mut initiator, mut responder) = pair();
+        let hello = initiator.start().unwrap().unwrap();
+        let ack = responder.on_packet(&hello).unwrap().unwrap();
+        let kx = initiator.on_packet(&ack).unwrap().unwrap();
+        let confirm = responder.on_packet(&kx).unwrap().unwrap();
+        initiator.on_packet(&confirm).unwrap();
+
+        // KX 重传：responder 已 Established，应重发 KX_CONFIRM 且不重复派生
+        let resent = responder.on_packet(&kx).unwrap().unwrap();
+        assert_eq!(resent, confirm);
+        assert_eq!(responder.state(), HandshakeState::Established);
     }
 }

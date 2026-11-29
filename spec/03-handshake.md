@@ -31,6 +31,9 @@ Responder: Idle ──收 HELLO──> HelloAcked ──收 KX──> (发 KX_CO
 | Initiator | KxSent | 收 KX_CONFIRM | Established | 验签，派生会话密钥 |
 | 任意 | 等待态 | 超时 ×(3+1) | Failed(Timeout) | 停止重发 |
 | 任意 | 任意 | 收 BYE | Failed(reason) | 终止 |
+| Responder | HelloAcked | 收重传 HELLO | HelloAcked | 校验同一身份，重发上一条 HELLO_ACK |
+| Initiator | KxSent | 收重传 HELLO_ACK | KxSent | 校验同一轮协商，重发上一条 KX |
+| Responder | Established | 收重传 KX | Established | 重发上一条 KX_CONFIRM，不重复派生密钥 |
 
 ## 3. 握手流程（时序）
 
@@ -82,6 +85,8 @@ responder 的签名摘要：
 | 心跳判死 | 30 秒无任何报文 |
 
 超时后重发**最近一次发送的报文**（字节级重发，seq 不变）；重试耗尽进入 `Failed(Timeout)`。
+
+重传幂等：等待态/已建立态收到**上一阶段报文的重传**时，不得报错或重复推进状态机——校验内容与本轮一致后，重发对应的上一条响应（HELLO→HELLO_ACK、HELLO_ACK→KX、KX→KX_CONFIRM）。这是 UDP 丢包下握手可完成的前提。
 
 ## 7. 完成后
 

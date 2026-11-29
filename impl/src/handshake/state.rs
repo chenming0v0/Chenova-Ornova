@@ -16,7 +16,6 @@ pub enum HandshakeState {
     HelloSent,
     HelloAcked,
     KxSent,
-    KxConfirmed,
     Established,
     Failed(ByeReason),
 }
