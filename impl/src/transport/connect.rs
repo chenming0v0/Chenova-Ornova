@@ -251,7 +251,7 @@ fn connect(
                 _ = indications => operation.await,
             }
         })?;
-    let parts = runtime::receive(&mut ready, budget + Duration::from_secs(1), &cancel)??;
+    let parts = runtime::receive_ready(&mut ready, budget + Duration::from_secs(1), &cancel)??;
     Ok(DirectSession::new(parts, owner, cancel))
 }
 async fn select_path(

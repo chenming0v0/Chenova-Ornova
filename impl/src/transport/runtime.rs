@@ -153,13 +153,21 @@ pub(crate) fn receive<T>(
     timeout: Duration,
     cancel: &CancelHandle,
 ) -> Result<T> {
-    receive_two(receiver, timeout, cancel, cancel)
+    receive_two(receiver, timeout, cancel, cancel, false)
+}
+pub(crate) fn receive_ready<T>(
+    receiver: &mut queue::Receiver<T>,
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> Result<T> {
+    receive_two(receiver, timeout, cancel, cancel, true)
 }
 pub(crate) fn receive_two<T>(
     receiver: &mut queue::Receiver<T>,
     timeout: Duration,
     cancel: &CancelHandle,
     operation: &CancelHandle,
+    prefer_ready: bool,
 ) -> Result<T> {
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -167,14 +175,16 @@ pub(crate) fn receive_two<T>(
     let waker = Waker::from(Arc::new(WaitingThread(thread::current())));
     let mut context = Context::from_waker(&waker);
     loop {
+        if !prefer_ready && (cancel.is_cancelled() || operation.is_cancelled()) {
+            return Err(Error::Cancelled);
+        }
         match receiver.poll_recv(&mut context) {
             Poll::Ready(Some(value)) => return Ok(value),
             Poll::Ready(None) => return Err(Error::Closed),
             Poll::Pending => {}
         }
-        // 先交付已排队的操作终态；owner 在发送终态后会取消运行时，
-        // 若先看取消标志会把 HandshakeTimeout 等真实错误误报成 Cancelled。
-        if cancel.is_cancelled() || operation.is_cancelled() {
+        // Setup owner 在发送握手终态后会取消运行时，先取队列以保留具体错误。
+        if prefer_ready && (cancel.is_cancelled() || operation.is_cancelled()) {
             return Err(Error::Cancelled);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());

@@ -257,7 +257,7 @@ impl DirectListener {
             self.owner = Some(owner);
             self.ready = Some(ready);
         }
-        let parts = runtime::receive(
+        let parts = runtime::receive_ready(
             self.ready.as_mut().ok_or(Error::Closed)?,
             timeout,
             &self.cancel,

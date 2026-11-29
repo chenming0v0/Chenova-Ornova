@@ -85,7 +85,8 @@ impl TurnAllocation {
             thread: Some(thread),
             done,
         };
-        let local = runtime::receive(&mut response, budget + Duration::from_secs(1), &cancel)??;
+        let local =
+            runtime::receive_ready(&mut response, budget + Duration::from_secs(1), &cancel)??;
         Ok(Self {
             socket: Arc::new(Socket {
                 bridge,

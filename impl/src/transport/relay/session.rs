@@ -51,7 +51,7 @@ impl TurnAllocation {
                 .map_err(|_| Error::HandshakeTimeout)?
             },
         )?;
-        let parts = runtime::receive(&mut ready, budget + Duration::from_secs(1), &cancel)??;
+        let parts = runtime::receive_ready(&mut ready, budget + Duration::from_secs(1), &cancel)??;
         let mut session = DirectSession::new(parts, owner, cancel);
         session.mark_relay();
         Ok(session)
@@ -96,7 +96,7 @@ impl TurnAllocation {
                     .map_err(|_| Error::HandshakeTimeout)?
             },
         )?;
-        let parts = runtime::receive(&mut ready, budget + Duration::from_secs(1), &cancel)??;
+        let parts = runtime::receive_ready(&mut ready, budget + Duration::from_secs(1), &cancel)??;
         let mut session = DirectSession::new(parts, owner, cancel);
         session.mark_relay();
         Ok(session)
