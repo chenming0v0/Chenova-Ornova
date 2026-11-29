@@ -18,6 +18,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
 
 jobs:
   branch-policy:
@@ -72,8 +74,37 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  source:
+    needs: lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: .
+      - name: Vendor fixed dependency source
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo vendor --locked vendor > vendor-config.toml
+      - name: Package canonical corresponding source
+        run: python scripts/package_source.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ornova-control2-source
+          path: source-dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+
   linux:
-    needs: [branch-policy, lock]
+    needs: [branch-policy, lock, source]
     strategy:
       matrix:
         include:
@@ -142,9 +173,10 @@ jobs:
             metadata.json
             dependency-features.txt
           if-no-files-found: error
-      - name: Vendor dependency source and licenses
-        shell: bash
-        run: cargo vendor --locked vendor > vendor-config.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-source
+          path: build/source-input
       - name: Package platform distribution
         shell: bash
         run: python scripts/package_dist.py --target ${{ matrix.target }}
@@ -152,11 +184,19 @@ jobs:
         with:
           name: Chenova-Ornova-${{ matrix.target }}
           path: dist/
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-release-${{ matrix.target }}
+          path: release-upload/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
 
   build:
-    needs: [branch-policy, lock, linux]
+    needs: [branch-policy, lock, source, linux]
     strategy:
       fail-fast: false
       matrix:
@@ -229,9 +269,10 @@ jobs:
             metadata.json
             dependency-features.txt
           if-no-files-found: error
-      - name: Vendor dependency source and licenses
-        shell: bash
-        run: cargo vendor --locked vendor > vendor-config.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-source
+          path: build/source-input
       - name: Package platform distribution
         shell: bash
         run: python scripts/package_dist.py --target ${{ matrix.target }}
@@ -239,5 +280,13 @@ jobs:
         with:
           name: Chenova-Ornova-${{ matrix.target }}
           path: dist/
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-release-${{ matrix.target }}
+          path: release-upload/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
