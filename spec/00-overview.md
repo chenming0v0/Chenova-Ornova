@@ -54,7 +54,9 @@
 ## 5. 版本策略
 
 - 当前版本号 `0`（`PROTOCOL_VERSION = 0`）。
-- 版本协商：HELLO 携带 `[min_version, max_version]`，响应方取交集最大值；无交集回 `BYE(VersionMismatch)`。
+- 版本协商：HELLO 携带 `[min_version, max_version]`；响应方计算
+  `agreed = min(peer.max_version, local.max_version)`，且必须满足
+  `agreed >= max(peer.min_version, local.min_version)`（即双方区间的交集上界）；无交集回 `BYE(VersionMismatch)`。
 - v0 内不做破坏性变更；新增可选字段通过新报文类型扩展。
 
 ## 6. 文档索引
