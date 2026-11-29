@@ -279,7 +279,7 @@ async fn incoming_session(
         .map_err(|_| Error::Authentication)?
         .await
         .map_err(|_| Error::Authentication)?;
-    let result = async {
+    let result: Result<Established> = async {
         if let Some(peer) = peer {
             tls::check_client_name(&connection, &peer)?;
             let (mut send, mut recv) = connection.accept_bi().await.map_err(|_| Error::Closed)?;
