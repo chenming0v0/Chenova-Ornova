@@ -19,7 +19,29 @@ impl/    # Rust 参考实现（lib crate）
 
 ## 状态
 
-规范起草中。当前待定：报文格式与版本化、密钥分配粒度（按设备 / 按会话）。
+M1 骨架已落地（`v0.1.0-m1`）：
+
+- `spec/`：v0 协议规格定稿（总览、线格式、信令 API、握手、加密、发现、错误码）；
+- `impl/`：`ornova` crate——报文编解码、Ed25519 身份、X25519 + HKDF + ChaCha20-Poly1305 会话密钥、握手状态机、局域网发现；
+- 29 个单元测试覆盖编解码 roundtrip、密钥协商、握手全流程与超时重试。
+
+实现零 IO、零异步运行时：网络收发由上层（Oreach engine / Onexus server）注入。
+
+## 被依赖方式
+
+```toml
+ornova = { git = "https://github.com/chenming0v0/Chenova-Ornova", branch = "dev" }
+```
+
+仓库根的虚拟 workspace 保证 Cargo 能解析到 `impl/` 下的 `ornova` 包。
+
+## 本地验证
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
 
 ## 许可
 

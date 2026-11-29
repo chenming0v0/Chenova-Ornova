@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# 虚拟 workspace：让上层仓库以 git 依赖方式解析 impl/ 下的 ornova crate
+[workspace]
+resolver = "2"
+members = ["impl"]
