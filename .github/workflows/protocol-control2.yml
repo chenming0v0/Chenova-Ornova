@@ -50,15 +50,11 @@ jobs:
       - name: Resolve or verify lockfile
         shell: bash
         run: |
-          if [ -f Cargo.lock ]; then
-            cargo metadata --locked --format-version 1 > /dev/null
-          else
-            cargo generate-lockfile
-            cargo update -p quinn-proto --precise 0.11.19
-            cargo update -p quinn-udp --precise 0.5.16
-            cargo update -p rustls-webpki --precise 0.103.17
-            cargo update -p ring --precise 0.17.14
-          fi
+          cargo update --workspace
+          cargo update -p quinn-proto --precise 0.11.19
+          cargo update -p quinn-udp --precise 0.5.16
+          cargo update -p rustls-webpki --precise 0.103.17
+          cargo update -p ring --precise 0.17.14
       - name: Record exact dependency graph
         run: |
           python scripts/check_transport.py --lock
