@@ -14,3 +14,6 @@ __pycache__/
 .idea/
 Thumbs.db
 .DS_Store
+
+# 公开固定种子测试向量，不能作为产品身份使用。
+!/impl/tests/fixtures/legacy-ed25519.pem
