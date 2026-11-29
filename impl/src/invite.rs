@@ -223,7 +223,8 @@ impl Invitation {
         self.peer_trust()?;
         VerifyingKey::from_bytes(&self.responder).map_err(|_| Error::InvalidInput)?;
         for (index, candidate) in self.candidates.iter().enumerate() {
-            if !matches!(candidate.kind.as_str(), "host" | "srflx")
+            if !matches!(candidate.kind.as_str(), "host" | "srflx" | "relay")
+                || (candidate.kind == "relay" && (self.grant != Grant::MediaSession || self.auth_mode != "mtls" || !candidate.ip.is_ipv4()))
                 || candidate.family != if candidate.ip.is_ipv4() { 4 } else { 6 }
                 || !valid_address(candidate.address())
                 || self.candidates[..index]
