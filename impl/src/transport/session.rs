@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    framing,
+    framing, media, media_driver,
     runtime::{self, RuntimeOwner},
-    CancelHandle,
+    CancelHandle, Grant,
 };
 use crate::{
     identity::{device_id, hex},
     Error, Result, MAX_MESSAGE,
 };
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 pub(crate) struct Established {
@@ -17,6 +21,7 @@ pub(crate) struct Established {
     pub recv: quinn::RecvStream,
     pub peer: [u8; 32],
     pub session: [u8; 16],
+    pub grant: Grant,
 }
 pub(crate) struct Command {
     payload: Vec<u8>,
@@ -28,19 +33,51 @@ pub(crate) struct SessionParts {
     local: SocketAddr,
     peer: [u8; 32],
     session: [u8; 16],
+    grant: Grant,
+    media: Option<media::Parts>,
 }
 pub struct DirectSession {
     parts: SessionParts,
-    owner: RuntimeOwner,
+    owner: Arc<SessionOwner>,
+    media: Option<media::MediaSession>,
     cancel: CancelHandle,
 }
+pub(super) struct SessionOwner {
+    runtime: Mutex<RuntimeOwner>,
+    pub cancel: CancelHandle,
+}
+impl SessionOwner {
+    pub fn stop(&self) -> Result<()> {
+        self.cancel.cancel();
+        self.runtime.lock().map_err(|_| Error::Unavailable)?.stop();
+        Ok(())
+    }
+}
 impl DirectSession {
-    pub(crate) fn new(parts: SessionParts, owner: RuntimeOwner, cancel: CancelHandle) -> Self {
+    pub(crate) fn new(mut parts: SessionParts, owner: RuntimeOwner, cancel: CancelHandle) -> Self {
+        let owner = Arc::new(SessionOwner {
+            runtime: Mutex::new(owner),
+            cancel: cancel.clone(),
+        });
+        let media = parts
+            .media
+            .take()
+            .map(|parts| media::MediaSession::new(parts, owner.clone()));
         Self {
             parts,
             owner,
+            media,
             cancel,
         }
+    }
+    pub fn grant(&self) -> Grant {
+        self.parts.grant
+    }
+    pub fn media(&self) -> Result<media::MediaSession> {
+        self.media.clone().ok_or(Error::AuthorizationDenied)
+    }
+    pub fn into_media(self) -> Result<media::MediaSession> {
+        self.media()
     }
     pub fn cancel_handle(&self) -> CancelHandle {
         self.cancel.clone()
@@ -89,8 +126,7 @@ impl DirectSession {
         runtime::receive(&mut self.parts.events, timeout, &self.cancel)?
     }
     pub fn close(&mut self) -> Result<()> {
-        self.owner.stop();
-        Ok(())
+        self.owner.stop()
     }
 }
 pub(crate) fn channels(
@@ -100,9 +136,16 @@ pub(crate) fn channels(
     SessionParts,
     mpsc::Receiver<Command>,
     mpsc::Sender<Result<Vec<u8>>>,
+    Option<media_driver::Driver>,
 ) {
     let (commands, receiver) = mpsc::channel(8);
     let (events, incoming) = mpsc::channel(64);
+    let (media, driver) = if established.grant == Grant::MediaSession {
+        let (parts, driver) = media_driver::channels();
+        (Some(parts), Some(driver))
+    } else {
+        (None, None)
+    };
     (
         SessionParts {
             commands,
@@ -110,12 +153,15 @@ pub(crate) fn channels(
             local: endpoint.local_addr().expect("活跃 Endpoint 有本地地址"),
             peer: established.peer,
             session: established.session,
+            grant: established.grant,
+            media,
         },
         receiver,
         events,
+        driver,
     )
 }
-pub(crate) async fn serve(
+pub(crate) async fn serve_diagnostic(
     mut established: Established,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Result<Vec<u8>>>,
@@ -128,6 +174,9 @@ pub(crate) async fn serve(
                 Err(error) => break Err(error),
             };
             if events.send(Ok(bytes)).await.is_err() {
+                if established.grant == Grant::MediaSession {
+                    std::future::pending::<()>().await;
+                }
                 break Err(Error::Closed);
             }
         }
@@ -141,6 +190,9 @@ pub(crate) async fn serve(
                 return Err(Error::Closed);
             }
         }
+        if established.grant == Grant::MediaSession {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     };
     let result = tokio::select! {
@@ -149,8 +201,33 @@ pub(crate) async fn serve(
         _ = established.connection.closed() => Err(Error::Closed),
         _ = tokio::time::sleep(Duration::from_secs(3600)) => Err(Error::SessionExpired),
     };
-    established.connection.close(0u32.into(), b"closed");
+    if established.grant == Grant::DiagnosticEcho {
+        established.connection.close(0u32.into(), b"closed");
+    }
     if let Err(error) = result {
         let _ = events.try_send(Err(error));
+    }
+}
+
+pub(crate) async fn serve(
+    established: Established,
+    commands: mpsc::Receiver<Command>,
+    events: mpsc::Sender<Result<Vec<u8>>>,
+    driver: Option<media_driver::Driver>,
+) {
+    if let Some(driver) = driver {
+        // 授权stream保留诊断兼容能力；媒体句柄转移后丢弃诊断消费者不会终止媒体。
+        let connection = established.connection.clone();
+        let diagnostic = serve_diagnostic(established, commands, events);
+        tokio::pin!(diagnostic);
+        let media = media_driver::serve(connection.clone(), driver);
+        tokio::pin!(media);
+        tokio::select! {
+            _ = &mut media => {},
+            _ = &mut diagnostic => { media.await; },
+        }
+        connection.close(0u32.into(), b"closed");
+    } else {
+        serve_diagnostic(established, commands, events).await;
     }
 }

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::PeerTrust;
+use super::{
+    grant::{diagnostic_features, is_diagnostic},
+    PeerTrust,
+};
 use crate::{invite::decode_array, Error, Invitation, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -13,6 +16,8 @@ pub(crate) struct EnrollRequest {
     pub client_identity_key: String,
     pub client_root_der: String,
     pub request_id: String,
+    #[serde(default = "diagnostic_features", skip_serializing_if = "is_diagnostic")]
+    pub requested_features: Vec<String>,
 }
 impl Drop for EnrollRequest {
     fn drop(&mut self) {
@@ -25,6 +30,8 @@ pub(crate) struct EnrollAccepted {
     pub context_id: String,
     pub request_id: String,
     pub next_alpn: String,
+    #[serde(default = "diagnostic_features", skip_serializing_if = "is_diagnostic")]
+    pub granted_features: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +86,9 @@ impl Admission {
         connection: usize,
     ) -> Result<(PeerTrust, EnrollAccepted)> {
         self.credentials(&request.context_id, &request.admission_secret)?;
+        if request.requested_features != self.invite.grant().features() {
+            return Err(Error::AuthorizationDenied);
+        }
         if self.invite.auth_mode() != "enroll_then_mtls" {
             return Err(Error::InvalidState);
         }
@@ -100,6 +110,7 @@ impl Admission {
             context_id: request.context_id.clone(),
             request_id: request.request_id.clone(),
             next_alpn: crate::PROTOCOL.into(),
+            granted_features: self.invite.grant().features(),
         };
         match &self.state {
             State::Available => {
@@ -123,7 +134,7 @@ impl Admission {
     }
     pub fn consume(&mut self, request: &Authorize, peer: &PeerTrust) -> Result<[u8; 16]> {
         self.credentials(&request.context_id, &request.admission_secret)?;
-        if request.requested_features != ["diagnostic_echo"] {
+        if request.requested_features != self.invite.grant().features() {
             return Err(Error::AuthorizationDenied);
         }
         let session = decode_array(&request.session_id)?;

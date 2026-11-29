@@ -185,12 +185,27 @@ pub fn binding_response(packet: &[u8], source: SocketAddr) -> Result<Vec<u8>> {
 }
 
 pub fn discover(socket: &UdpSocket, server: SocketAddr, budget: Duration) -> Result<SocketAddr> {
+    discover_cancellable(socket, server, budget, &crate::CancelHandle::new())
+}
+
+/// 仅在 Quinn 接管 socket 前调用；退出时恢复调用方的读取超时。
+pub fn discover_cancellable(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    budget: Duration,
+    cancel: &crate::CancelHandle,
+) -> Result<SocketAddr> {
     let old_timeout = socket.read_timeout()?;
-    let result = discover_inner(socket, server, budget);
+    let result = discover_inner(socket, server, budget, cancel);
     socket.set_read_timeout(old_timeout)?;
     result
 }
-fn discover_inner(socket: &UdpSocket, server: SocketAddr, budget: Duration) -> Result<SocketAddr> {
+fn discover_inner(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    budget: Duration,
+    cancel: &crate::CancelHandle,
+) -> Result<SocketAddr> {
     let id = random()?;
     let request = encode_binding_request(id);
     let start = Instant::now();
@@ -198,6 +213,9 @@ fn discover_inner(socket: &UdpSocket, server: SocketAddr, budget: Duration) -> R
     let mut next = 0;
     let mut bytes = [0; 1201];
     loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let elapsed = start.elapsed();
         if elapsed >= limit {
             return Err(if budget < DEFAULT_TIMEOUT {
@@ -217,9 +235,14 @@ fn discover_inner(socket: &UdpSocket, server: SocketAddr, budget: Duration) -> R
         };
         socket.set_read_timeout(Some(
             wake.saturating_sub(start.elapsed())
-                .max(Duration::from_millis(1)),
+                .max(Duration::from_millis(1))
+                .min(Duration::from_millis(25)),
         ))?;
-        match socket.recv_from(&mut bytes) {
+        let received = socket.recv_from(&mut bytes);
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match received {
             Ok((len, source)) if source == server => {
                 match decode_binding_success(&bytes[..len], id) {
                     Ok(address) => return Ok(address),

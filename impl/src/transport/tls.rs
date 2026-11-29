@@ -82,7 +82,7 @@ impl TlsIdentity {
         vec![self.leaf.clone()]
     }
 }
-fn transport() -> Arc<quinn::TransportConfig> {
+fn transport(media: bool) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config.keep_alive_interval(Some(Duration::from_secs(15)));
     config.max_idle_timeout(Some(
@@ -94,12 +94,31 @@ fn transport() -> Arc<quinn::TransportConfig> {
     config.receive_window(128_000u32.into());
     config.send_window(128_000);
     config.datagram_receive_buffer_size(None);
+    if media {
+        config.max_concurrent_bidi_streams(17u32.into());
+        config.receive_window(1_048_576u32.into());
+        config.send_window(1_048_576);
+        config.datagram_receive_buffer_size(Some(64 * 1200));
+        config.datagram_send_buffer_size(64 * 1200);
+        config.initial_mtu(1200);
+        config.min_mtu(1200);
+        config.mtu_discovery_config(None);
+    }
     Arc::new(config)
 }
+#[cfg(test)]
 pub(crate) fn client(
     identity: &Identity,
     peer: &PeerTrust,
     enrollment: bool,
+) -> Result<quinn::ClientConfig> {
+    client_with_grant(identity, peer, enrollment, super::Grant::DiagnosticEcho)
+}
+pub(crate) fn client_with_grant(
+    identity: &Identity,
+    peer: &PeerTrust,
+    enrollment: bool,
+    grant: super::Grant,
 ) -> Result<quinn::ClientConfig> {
     let material = identity.tls_identity()?;
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -125,10 +144,20 @@ pub(crate) fn client(
     let mut config = quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(crypto).map_err(|_| Error::Unavailable)?,
     ));
-    config.transport_config(transport());
+    config.transport_config(transport(
+        !enrollment && grant == super::Grant::MediaSession,
+    ));
     Ok(config)
 }
+#[cfg(test)]
 pub(crate) fn server(identity: &Identity, peer: Option<&PeerTrust>) -> Result<quinn::ServerConfig> {
+    server_with_grant(identity, peer, super::Grant::DiagnosticEcho)
+}
+pub(crate) fn server_with_grant(
+    identity: &Identity,
+    peer: Option<&PeerTrust>,
+    grant: super::Grant,
+) -> Result<quinn::ServerConfig> {
     let material = identity.tls_identity()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -158,7 +187,9 @@ pub(crate) fn server(identity: &Identity, peer: Option<&PeerTrust>) -> Result<qu
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(crypto).map_err(|_| Error::Unavailable)?,
     ));
-    config.transport_config(transport());
+    config.transport_config(transport(
+        peer.is_some() && grant == super::Grant::MediaSession,
+    ));
     Ok(config)
 }
 pub(crate) fn check_client_name(connection: &quinn::Connection, peer: &PeerTrust) -> Result<()> {

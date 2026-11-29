@@ -8,6 +8,7 @@ use std::{
     future::Future,
     net::UdpSocket,
     sync::{mpsc, Arc},
+    task::{Context, Poll, Wake, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -65,13 +66,13 @@ impl RuntimeOwner {
                             };
                             match result {
                                 Ok(established) => {
-                                    let (parts, commands, events) =
+                                    let (parts, commands, events, media) =
                                         session::channels(&established, &endpoint);
                                     if ready.send(Ok(parts)).await.is_ok() {
                                         tokio::select! {
                                             biased;
                                             _ = signal.cancelled() => {},
-                                            _ = session::serve(established, commands, events) => {},
+                                            _ = session::serve(established, commands, events, media) => {},
                                         }
                                     }
                                 }
@@ -124,22 +125,43 @@ pub(crate) fn receive<T>(
     timeout: Duration,
     cancel: &CancelHandle,
 ) -> Result<T> {
+    receive_two(receiver, timeout, cancel, cancel)
+}
+pub(crate) fn receive_two<T>(
+    receiver: &mut queue::Receiver<T>,
+    timeout: Duration,
+    cancel: &CancelHandle,
+    operation: &CancelHandle,
+) -> Result<T> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(Error::InvalidInput)?;
+    let waker = Waker::from(Arc::new(WaitingThread(thread::current())));
+    let mut context = Context::from_waker(&waker);
     loop {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || operation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        match receiver.try_recv() {
-            Ok(value) => return Ok(value),
-            Err(queue::error::TryRecvError::Disconnected) => return Err(Error::Closed),
-            Err(queue::error::TryRecvError::Empty) => {}
+        match receiver.poll_recv(&mut context) {
+            Poll::Ready(Some(value)) => return Ok(value),
+            Poll::Ready(None) => return Err(Error::Closed),
+            Poll::Pending => {}
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::Timeout);
         }
-        thread::sleep(remaining.min(Duration::from_millis(2)));
+        // 队列就绪立即唤醒，媒体每包不增加固定轮询延迟；短等待仍检查取消。
+        thread::park_timeout(remaining.min(Duration::from_millis(2)));
+    }
+}
+
+struct WaitingThread(thread::Thread);
+impl Wake for WaitingThread {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
     }
 }

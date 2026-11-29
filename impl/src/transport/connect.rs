@@ -4,7 +4,7 @@ use super::{
     framing,
     runtime::{self, RuntimeOwner},
     session::Established,
-    tls, CancelHandle, DirectSession,
+    tls, CancelHandle, DirectSession, Grant,
 };
 use crate::{
     identity::{device_id, hex, random_id},
@@ -42,6 +42,23 @@ impl DirectSession {
         expected_peer: Option<[u8; 32]>,
         cancel: CancelHandle,
     ) -> Result<Self> {
+        Self::connect_with_grant_cancellable(
+            identity,
+            invite,
+            timeout,
+            expected_peer,
+            cancel,
+            Grant::DiagnosticEcho,
+        )
+    }
+    pub fn connect_with_grant_cancellable(
+        identity: Identity,
+        invite: &str,
+        timeout: Duration,
+        expected_peer: Option<[u8; 32]>,
+        cancel: CancelHandle,
+        grant: Grant,
+    ) -> Result<Self> {
         let invite = Invitation::from_uri(invite)?;
         let address = invite
             .candidates()
@@ -71,6 +88,7 @@ impl DirectSession {
             expected_peer,
             cancel,
             false,
+            grant,
         )
     }
     // 候选地址不构成认证；标准 TLS 校验成功后才发送业务凭据。
@@ -116,6 +134,7 @@ impl DirectSession {
             expected_peer,
             cancel,
             true,
+            Grant::DiagnosticEcho,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -129,6 +148,30 @@ impl DirectSession {
         expected_peer: Option<[u8; 32]>,
         cancel: CancelHandle,
     ) -> Result<Self> {
+        Self::connect_candidates_with_grant_cancellable(
+            identity,
+            invite,
+            socket,
+            candidates,
+            session,
+            timeout,
+            expected_peer,
+            cancel,
+            Grant::DiagnosticEcho,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_candidates_with_grant_cancellable(
+        identity: Identity,
+        invite: Invitation,
+        socket: UdpSocket,
+        candidates: Vec<SocketAddr>,
+        session: [u8; 16],
+        timeout: Duration,
+        expected_peer: Option<[u8; 32]>,
+        cancel: CancelHandle,
+        grant: Grant,
+    ) -> Result<Self> {
         connect(
             identity,
             invite,
@@ -139,6 +182,7 @@ impl DirectSession {
             expected_peer,
             cancel,
             true,
+            grant,
         )
     }
 }
@@ -153,11 +197,15 @@ fn connect(
     expected: Option<[u8; 32]>,
     cancel: CancelHandle,
     coordinated: bool,
+    grant: Grant,
 ) -> Result<DirectSession> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     invite.validate()?;
+    if invite.grant() != grant {
+        return Err(Error::AuthorizationDenied);
+    }
     if expected.is_some_and(|key| key != invite.public_key()) {
         return Err(Error::IdentityChanged);
     }
@@ -246,7 +294,7 @@ async fn establish(
     let enrollment = invite.auth_mode() == "enroll_then_mtls";
     let first = select_path(
         &endpoint,
-        tls::client(&identity, &trust, enrollment)?,
+        tls::client_with_grant(&identity, &trust, enrollment, invite.grant())?,
         &candidates,
         &trust.name,
     )
@@ -260,6 +308,7 @@ async fn establish(
             client_identity_key: URL_SAFE_NO_PAD.encode(identity.public_key()),
             client_root_der: identity.transport_identity()?.root_certificate_der,
             request_id: URL_SAFE_NO_PAD.encode(random_id()?),
+            requested_features: invite.grant().features(),
         };
         framing::write_json(&mut send, &request).await?;
         let accepted: EnrollAccepted = framing::read_json(&mut recv)
@@ -268,12 +317,13 @@ async fn establish(
         if accepted.context_id != request.context_id
             || accepted.request_id != request.request_id
             || accepted.next_alpn != crate::PROTOCOL
+            || accepted.granted_features != invite.grant().features()
         {
             return Err(Error::AuthorizationDenied);
         }
         let connection = endpoint
             .connect_with(
-                tls::client(&identity, &trust, false)?,
+                tls::client_with_grant(&identity, &trust, false, invite.grant())?,
                 first.remote_address(),
                 &trust.name,
             )
@@ -290,7 +340,7 @@ async fn establish(
         context_id: URL_SAFE_NO_PAD.encode(invite.context),
         admission_secret: URL_SAFE_NO_PAD.encode(invite.secret.as_slice()),
         session_id: URL_SAFE_NO_PAD.encode(session),
-        requested_features: vec!["diagnostic_echo".into()],
+        requested_features: invite.grant().features(),
     };
     framing::write_json(&mut send, &request).await?;
     let authorized: Authorized = framing::read_json(&mut recv)
@@ -298,7 +348,7 @@ async fn establish(
         .map_err(|error| remote_error(&connection, error))?;
     if authorized.session_id != request.session_id
         || authorized.peer_device_id != hex(&device_id(&trust.public_key))
-        || authorized.granted_features != ["diagnostic_echo"]
+        || authorized.granted_features != invite.grant().features()
     {
         return Err(Error::AuthorizationDenied);
     }
@@ -311,6 +361,7 @@ async fn establish(
         recv,
         peer: trust.public_key,
         session,
+        grant: invite.grant(),
     })
 }
 

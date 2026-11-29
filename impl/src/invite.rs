@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::{
     identity::{device_id, hex, random, random_id},
-    DeviceTransportIdentity, Error, Identity, PeerTrust, Result,
+    DeviceTransportIdentity, Error, Grant, Identity, PeerTrust, Result,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::VerifyingKey;
@@ -56,6 +56,7 @@ impl Drop for Document {
 pub struct Invitation {
     pub(crate) transport: DeviceTransportIdentity,
     pub(crate) auth_mode: String,
+    pub(crate) grant: Grant,
     pub(crate) context: [u8; 16],
     pub(crate) responder: [u8; 32],
     pub(crate) secret: Zeroizing<[u8; 32]>,
@@ -64,12 +65,21 @@ pub struct Invitation {
 }
 impl Invitation {
     pub fn create(identity: &Identity, address: SocketAddr, lifetime: u64) -> Result<Self> {
+        Self::create_with_grant(identity, address, lifetime, Grant::DiagnosticEcho)
+    }
+    pub fn create_with_grant(
+        identity: &Identity,
+        address: SocketAddr,
+        lifetime: u64,
+        grant: Grant,
+    ) -> Result<Self> {
         if lifetime == 0 || lifetime > 600 {
             return Err(Error::InvalidInput);
         }
         let invite = Self {
             transport: identity.transport_identity()?,
             auth_mode: "enroll_then_mtls".into(),
+            grant,
             context: random_id()?,
             responder: identity.public_key(),
             secret: Zeroizing::new(random()?),
@@ -125,9 +135,7 @@ impl Invitation {
         if !matches!(doc.auth_mode.as_str(), "enroll_then_mtls" | "mtls") {
             return Err(Error::InvalidInput);
         }
-        if doc.granted_features != ["diagnostic_echo"] {
-            return Err(Error::MissingRequiredFeature);
-        }
+        let grant = Grant::parse(&doc.granted_features)?;
         let invite = Self {
             transport: DeviceTransportIdentity {
                 profile: doc.transport_profile.clone(),
@@ -136,6 +144,7 @@ impl Invitation {
                 server_name: doc.server_name.clone(),
             },
             auth_mode: doc.auth_mode.clone(),
+            grant,
             context: decode_array(&doc.context_id)?,
             responder: decode_array(&doc.ed25519_public_key)?,
             secret: Zeroizing::new(decode_array(&doc.admission_secret)?),
@@ -164,7 +173,7 @@ impl Invitation {
             root_certificate_der: self.transport.root_certificate_der.clone(),
             root_certificate_sha256: self.transport.root_certificate_sha256.clone(),
             server_name: self.transport.server_name.clone(),
-            granted_features: vec!["diagnostic_echo".into()],
+            granted_features: self.grant.features(),
         };
         serde_json::to_string(&doc).map_err(|_| Error::InvalidInput)
     }
@@ -178,6 +187,9 @@ impl Invitation {
     }
     pub fn transport_identity(&self) -> &DeviceTransportIdentity {
         &self.transport
+    }
+    pub fn grant(&self) -> Grant {
+        self.grant
     }
     pub fn auth_mode(&self) -> &str {
         &self.auth_mode

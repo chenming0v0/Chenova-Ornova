@@ -40,6 +40,7 @@ fn incomplete_stream_frame_survives_recv_timeout_and_cancel_wakes_recv() {
                 recv,
                 peer: client_key,
                 session: [1; 16],
+                grant: crate::Grant::DiagnosticEcho,
             })
         },
     )
@@ -120,6 +121,7 @@ fn registration_is_not_a_session_and_only_same_connection_can_retry() {
             client_identity_key: URL_SAFE_NO_PAD.encode(client.public_key()),
             client_root_der: client.transport_identity().unwrap().root_certificate_der,
             request_id: URL_SAFE_NO_PAD.encode([4; 16]),
+            requested_features: vec!["diagnostic_echo".into()],
         };
         for _ in 0..2 {
             framing::write_json(&mut send, &request).await.unwrap();
@@ -296,6 +298,7 @@ fn bad_enrollment_token_or_root_never_reserves_identity() {
                         client.transport_identity().unwrap().root_certificate_der
                     },
                     request_id: URL_SAFE_NO_PAD.encode([8; 16]),
+                    requested_features: vec!["diagnostic_echo".into()],
                 };
                 framing::write_json(&mut send, &request).await.unwrap();
             }
@@ -365,6 +368,7 @@ fn blocked_partial_write_closes_connection_instead_of_appending_another_frame() 
                 recv,
                 peer: peer.public_key,
                 session: [4; 16],
+                grant: crate::Grant::DiagnosticEcho,
             })
         },
     )

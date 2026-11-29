@@ -4,7 +4,7 @@ use super::{
     framing,
     runtime::{self, RuntimeOwner},
     session::{Established, SessionParts},
-    tls, CancelHandle, DirectSession, PeerTrust,
+    tls, CancelHandle, DirectSession, Grant, PeerTrust,
 };
 use crate::{invite::unix_time, stun, Error, Identity, Invitation, Result};
 use std::{
@@ -41,6 +41,21 @@ impl DirectListener {
         advertise_ip: Option<IpAddr>,
         expected_peer: Option<[u8; 32]>,
     ) -> Result<Self> {
+        Self::bind_with_grant(
+            identity,
+            bind_addr,
+            advertise_ip,
+            expected_peer,
+            Grant::DiagnosticEcho,
+        )
+    }
+    pub fn bind_with_grant(
+        identity: Identity,
+        bind_addr: SocketAddr,
+        advertise_ip: Option<IpAddr>,
+        expected_peer: Option<[u8; 32]>,
+        grant: Grant,
+    ) -> Result<Self> {
         let socket = UdpSocket::bind(bind_addr)?;
         let local = socket.local_addr()?;
         let ip = match advertise_ip {
@@ -51,7 +66,12 @@ impl DirectListener {
         if ip.is_ipv4() != local.is_ipv4() {
             return Err(Error::InvalidInput);
         }
-        let invite = Invitation::create(&identity, SocketAddr::new(ip, local.port()), 600)?;
+        let invite = Invitation::create_with_grant(
+            &identity,
+            SocketAddr::new(ip, local.port()),
+            600,
+            grant,
+        )?;
         Self::from_socket(identity, socket, invite, expected_peer)
     }
     pub fn bind_trusted(
@@ -60,8 +80,28 @@ impl DirectListener {
         advertise_ip: Option<IpAddr>,
         peer: PeerTrust,
     ) -> Result<Self> {
-        let mut listener =
-            Self::bind_pinned(identity, bind_addr, advertise_ip, Some(peer.public_key))?;
+        Self::bind_trusted_with_grant(
+            identity,
+            bind_addr,
+            advertise_ip,
+            peer,
+            Grant::DiagnosticEcho,
+        )
+    }
+    pub fn bind_trusted_with_grant(
+        identity: Identity,
+        bind_addr: SocketAddr,
+        advertise_ip: Option<IpAddr>,
+        peer: PeerTrust,
+        grant: Grant,
+    ) -> Result<Self> {
+        let mut listener = Self::bind_with_grant(
+            identity,
+            bind_addr,
+            advertise_ip,
+            Some(peer.public_key),
+            grant,
+        )?;
         listener.invite.auth_mode = "mtls".into();
         listener.trusted = Some(peer);
         Ok(listener)
@@ -157,7 +197,12 @@ impl DirectListener {
         if self.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mapped = stun::discover(self.socket.as_ref().ok_or(Error::Closed)?, server, timeout)?;
+        let mapped = stun::discover_cancellable(
+            self.socket.as_ref().ok_or(Error::Closed)?,
+            server,
+            timeout,
+            &self.cancel,
+        )?;
         self.invite.add_reflexive(mapped)?;
         Ok(mapped)
     }
@@ -177,7 +222,8 @@ impl DirectListener {
         }
         if self.owner.is_none() {
             self.invite.validate()?;
-            let config = tls::server(&self.identity, self.trusted.as_ref())?;
+            let config =
+                tls::server_with_grant(&self.identity, self.trusted.as_ref(), self.invite.grant())?;
             let identity = self.identity.clone();
             let admission = Admission {
                 invite: self.invite.clone(),
@@ -235,11 +281,15 @@ async fn listen(
     let remaining = Duration::from_secs(admission.invite.expires_at().saturating_sub(unix_time()?));
     let admission = Arc::new(Mutex::new(admission));
     let mut tasks = JoinSet::new();
+    let mut formal = 0usize;
+    let mut enrollment_failed = false;
     let expires = tokio::time::sleep(remaining);
     tokio::pin!(expires);
     loop {
         tokio::select! {
+            biased;
             _ = &mut expires => return Err(Error::InvitationExpired),
+            // 先接收已到达的正式连接，避免登记关闭事件抢在它前面终结监听。
             incoming = endpoint.accept() => {
                 let incoming = incoming.ok_or(Error::Closed)?;
                 if tasks.len() >= 4 { incoming.refuse(); continue; }
@@ -248,22 +298,46 @@ async fn listen(
                     if matches!(state.state, State::Consumed) { incoming.refuse(); continue; }
                     state.peer().ok()
                 };
+                let is_formal = peer.is_some();
+                formal += usize::from(is_formal);
                 let identity = identity.clone();
                 let state = admission.clone();
                 let endpoint = endpoint.clone();
                 tasks.spawn(async move {
-                    tokio::time::timeout(Duration::from_secs(20), incoming_session(incoming, endpoint, identity, state, peer)).await.map_err(|_| Error::HandshakeTimeout)?
+                    let mut ownership = Ownership::Probe;
+                    let result = tokio::time::timeout(Duration::from_secs(20), incoming_session(incoming, endpoint, identity, state, peer, &mut ownership)).await.unwrap_or(Err(Error::HandshakeTimeout));
+                    (is_formal, ownership, result)
                 });
             }
             result = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(Ok(Ok(established))) = result {
-                    endpoint.set_server_config(None);
-                    tasks.abort_all();
-                    return Ok(established);
+                let (is_formal, ownership, result) = result.ok_or(Error::Unavailable)?.map_err(|_| Error::Unavailable)?;
+                formal -= usize::from(is_formal);
+                match result {
+                    Ok(established) => {
+                        endpoint.set_server_config(None);
+                        tasks.abort_all();
+                        return Ok(established);
+                    }
+                    Err(error) if matches!(ownership, Ownership::Consumed) => return Err(match error {
+                        // 外部短轮询Timeout不应掩盖已消费授权的终止失败。
+                        Error::Timeout => Error::HandshakeTimeout,
+                        other => other,
+                    }),
+                    Err(_) if matches!(ownership, Ownership::Reserved) => enrollment_failed = true,
+                    Err(_) => {},
+                }
+                if enrollment_failed && formal == 0 {
+                    // 预留不回滚；只有原登记任务已结束且所有正式完成路径均结束才报错。
+                    return Err(Error::InvitationUsed);
                 }
             }
         }
     }
+}
+enum Ownership {
+    Probe,
+    Reserved,
+    Consumed,
 }
 async fn incoming_session(
     incoming: quinn::Incoming,
@@ -271,9 +345,11 @@ async fn incoming_session(
     identity: Identity,
     state: Arc<Mutex<Admission>>,
     peer: Option<PeerTrust>,
+    ownership: &mut Ownership,
 ) -> Result<Established> {
     // 每条 incoming 固定自己的验证配置，登记连接不会因全局切换而升级。
-    let config = Arc::new(tls::server(&identity, peer.as_ref())?);
+    let grant = state.lock().map_err(|_| Error::Unavailable)?.invite.grant();
+    let config = Arc::new(tls::server_with_grant(&identity, peer.as_ref(), grant)?);
     let connection = incoming
         .accept_with(config)
         .map_err(|_| Error::Authentication)?
@@ -288,10 +364,11 @@ async fn incoming_session(
                 .lock()
                 .map_err(|_| Error::Unavailable)?
                 .consume(&request, &peer)?;
+            *ownership = Ownership::Consumed;
             let reply = Authorized {
                 session_id: request.session_id.clone(),
                 peer_device_id: identity.device_id(),
-                granted_features: vec!["diagnostic_echo".into()],
+                granted_features: grant.features(),
             };
             framing::write_json(&mut send, &reply).await?;
             Ok(Established {
@@ -300,6 +377,7 @@ async fn incoming_session(
                 recv,
                 peer: peer.public_key,
                 session,
+                grant,
             })
         } else {
             let (mut send, mut recv) = connection.accept_bi().await.map_err(|_| Error::Closed)?;
@@ -309,7 +387,12 @@ async fn incoming_session(
                     .lock()
                     .map_err(|_| Error::Unavailable)?
                     .reserve(request, connection.stable_id())?;
-                endpoint.set_server_config(Some(tls::server(&identity, Some(&peer))?));
+                *ownership = Ownership::Reserved;
+                endpoint.set_server_config(Some(tls::server_with_grant(
+                    &identity,
+                    Some(&peer),
+                    grant,
+                )?));
                 framing::write_json(&mut send, &reply).await?;
             }
         }
