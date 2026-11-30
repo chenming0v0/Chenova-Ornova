@@ -169,6 +169,36 @@ pub(crate) fn receive_two<T>(
     operation: &CancelHandle,
     prefer_ready: bool,
 ) -> Result<T> {
+    receive_two_with_terminal(receiver, timeout, cancel, operation, prefer_ready, None)
+}
+
+pub(crate) fn receive_session_event<T>(
+    receiver: &mut queue::Receiver<Result<T>>,
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> Result<T> {
+    receive_two_with_terminal(
+        receiver,
+        timeout,
+        cancel,
+        cancel,
+        false,
+        Some(is_closed_event::<T>),
+    )?
+}
+
+fn is_closed_event<T>(event: &Result<T>) -> bool {
+    matches!(event, Err(Error::Closed))
+}
+
+fn receive_two_with_terminal<T>(
+    receiver: &mut queue::Receiver<T>,
+    timeout: Duration,
+    cancel: &CancelHandle,
+    operation: &CancelHandle,
+    prefer_ready: bool,
+    terminal: Option<fn(&T) -> bool>,
+) -> Result<T> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(Error::InvalidInput)?;
@@ -176,6 +206,14 @@ pub(crate) fn receive_two<T>(
     let mut context = Context::from_waker(&waker);
     loop {
         if !prefer_ready && (cancel.is_cancelled() || operation.is_cancelled()) {
+            if let Some(is_terminal) = terminal {
+                // 会话终态先入队再触发取消；这里只检查现有队列，不等待后续事件。
+                while let Ok(value) = receiver.try_recv() {
+                    if is_terminal(&value) {
+                        return Ok(value);
+                    }
+                }
+            }
             return Err(Error::Cancelled);
         }
         match receiver.poll_recv(&mut context) {

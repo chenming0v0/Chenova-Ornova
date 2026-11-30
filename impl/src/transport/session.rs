@@ -134,7 +134,7 @@ impl DirectSession {
         outcome?
     }
     pub fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>> {
-        runtime::receive(&mut self.parts.events, timeout, &self.cancel)?
+        runtime::receive_session_event(&mut self.parts.events, timeout, &self.cancel)
     }
     pub fn close(&mut self) -> Result<()> {
         self.owner.stop()

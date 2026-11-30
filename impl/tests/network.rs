@@ -39,7 +39,11 @@ fn enrollment_mtls_echo_listener_drop_and_reliable_backpressure() {
             let data = session.recv(BUDGET).unwrap();
             session.send(&data).unwrap();
         }
-        assert!(matches!(session.recv(BUDGET), Err(Error::Closed)));
+        let terminal = session.recv(BUDGET);
+        assert!(
+            matches!(&terminal, Err(Error::Closed)),
+            "listener close must return Error::Closed, got {terminal:?}"
+        );
     });
     let mut session = DirectSession::connect(client, &invite, BUDGET).unwrap();
     assert_eq!(session.peer_public_key(), host_key);
