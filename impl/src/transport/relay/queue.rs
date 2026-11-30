@@ -225,3 +225,214 @@ impl UdpPoller for Poller {
         Poll::Pending
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::allocation::TurnAllocation;
+    use super::super::{TurnConfig, MAX_QUIC_UDP};
+    use crate::CancelHandle;
+    use quinn::{
+        udp::{RecvMeta, Transmit},
+        AsyncUdpSocket,
+    };
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::IoSliceMut,
+        net::SocketAddr,
+        sync::Arc,
+        task::{Context, Poll, Waker},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn hosted_isolated() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        assert_eq!(
+            std::env::var("ORNOVA_TEST_ISOLATED_NET").as_deref(),
+            Ok("1")
+        );
+        let host_namespace = std::env::var("ORNOVA_HOST_NETNS").expect("host namespace");
+        let current_namespace = std::fs::read_link("/proc/self/ns/net")
+            .expect("current namespace")
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(current_namespace, host_namespace);
+    }
+
+    fn allocation() -> TurnAllocation {
+        TurnAllocation::allocate(
+            TurnConfig {
+                server: std::env::var("ORNOVA_TEST_TURN")
+                    .expect("TURN server")
+                    .parse::<SocketAddr>()
+                    .expect("TURN address"),
+                bind: "127.0.0.1:0".parse().unwrap(),
+                username: "relay87".to_owned().into(),
+                password: std::env::var("ORNOVA_TEST_TURN_PASSWORD")
+                    .expect("TURN password")
+                    .into(),
+                realm: "ornova-test".into(),
+                credential_deadline: Instant::now() + Duration::from_secs(60),
+                session_deadline: Instant::now() + Duration::from_secs(60),
+                max_peer_udp_payload: MAX_QUIC_UDP,
+                relay_dont_fragment: true,
+            },
+            CancelHandle::new(),
+            Duration::from_secs(12),
+        )
+        .expect("TURN allocation")
+    }
+
+    fn receive(
+        socket: &dyn AsyncUdpSocket,
+        expected: &[u8],
+        expected_peer: SocketAddr,
+    ) -> (usize, SocketAddr, Vec<u8>) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let mut bytes = vec![0; 2048];
+            let mut bufs = [IoSliceMut::new(&mut bytes)];
+            let mut meta = [RecvMeta::default()];
+            let mut context = Context::from_waker(Waker::noop());
+            let result = socket.poll_recv(&mut context, &mut bufs, &mut meta);
+            drop(bufs);
+            match result {
+                Poll::Ready(Ok(count)) => {
+                    assert_eq!(count, 1);
+                    let len = meta[0].len;
+                    let peer = meta[0].addr;
+                    assert_eq!(len, expected.len());
+                    assert_eq!(peer, expected_peer);
+                    assert_eq!(&bytes[..len], expected);
+                    return (len, peer, bytes[..len].to_vec());
+                }
+                Poll::Ready(Err(error)) => panic!("adapter receive failed: {error}"),
+                Poll::Pending => {
+                    assert!(Instant::now() < deadline, "TURN relay receive timed out");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn assert_no_packet(socket: &dyn AsyncUdpSocket, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let mut bytes = [0; 2048];
+            let mut bufs = [IoSliceMut::new(&mut bytes)];
+            let mut meta = [RecvMeta::default()];
+            let mut context = Context::from_waker(Waker::noop());
+            let result = socket.poll_recv(&mut context, &mut bufs, &mut meta);
+            drop(bufs);
+            match result {
+                Poll::Ready(Ok(count)) => panic!("rejected datagram reached peer ({count})"),
+                Poll::Ready(Err(error)) => panic!("adapter receive failed: {error}"),
+                Poll::Pending => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn probe_direction(
+        name: &str,
+        sender: &Arc<dyn AsyncUdpSocket>,
+        receiver: &Arc<dyn AsyncUdpSocket>,
+        destination: SocketAddr,
+        marker: u8,
+    ) -> Value {
+        let accepted = vec![marker; MAX_QUIC_UDP];
+        let transmit = Transmit {
+            destination,
+            contents: &accepted,
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        };
+        sender.try_send(&transmit).expect("1452-byte adapter send");
+        let (received_len, observed_peer, received) = receive(
+            receiver.as_ref(),
+            &accepted,
+            sender.local_addr().expect("sender relay address"),
+        );
+
+        let rejected = vec![marker.wrapping_add(1); MAX_QUIC_UDP + 1];
+        let rejected_transmit = Transmit {
+            destination,
+            contents: &rejected,
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        };
+        let error = sender
+            .try_send(&rejected_transmit)
+            .expect_err("1453-byte adapter send must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let no_packet_window_ms = 100;
+        assert_no_packet(receiver.as_ref(), Duration::from_millis(no_packet_window_ms));
+
+        json!({
+            "name": name,
+            "sender_relay_address": sender.local_addr().expect("sender relay address").to_string(),
+            "relay_peer_address": destination.to_string(),
+            "receiver_relay_address": receiver.local_addr().expect("receiver relay address").to_string(),
+            "observed_peer_address": observed_peer.to_string(),
+            "transmit_contents_len_bytes": transmit.contents.len(),
+            "recv_meta_len_bytes": received_len,
+            "received_payload_sha256": sha256(&received),
+            "received_payload_matches": received == accepted,
+            "rejected_transmit_contents_len_bytes": rejected_transmit.contents.len(),
+            "adapter_rejection_kind": "InvalidInput",
+            "rejected_payload_sha256": sha256(&rejected),
+            "rejected_datagram_received": false,
+            "no_datagram_wait_ms": no_packet_window_ms
+        })
+    }
+
+    #[test]
+    #[ignore = "仅允许 task121 的 GitHub-hosted 隔离 TURN job 精确调用"]
+    fn hosted_turn_socket_boundary_probe() {
+        hosted_isolated();
+        assert_eq!(MAX_QUIC_UDP, 1452);
+        let mut a = allocation();
+        let mut b = allocation();
+        let a_address = a.local_addr();
+        let b_address = b.local_addr();
+        a.prepare_peer(b_address, Duration::from_secs(12))
+            .expect("A peer permission and ChannelBind");
+        b.prepare_peer(a_address, Duration::from_secs(12))
+            .expect("B peer permission and ChannelBind");
+        let a_socket = a.into_socket().expect("A prepared TURN socket");
+        let b_socket = b.into_socket().expect("B prepared TURN socket");
+
+        let directions = [
+            probe_direction("a_to_b", &a_socket, &b_socket, b_address, 0xA1),
+            probe_direction("b_to_a", &b_socket, &a_socket, a_address, 0xB2),
+        ];
+        let evidence = json!({
+            "schema": "ornova-relay-socket-boundary-v1",
+            "run_sha": std::env::var("GITHUB_SHA").expect("GitHub run SHA"),
+            "result": "passed",
+            "observation_source": "AsyncUdpSocket::try_send(Transmit.contents) and poll_recv(RecvMeta.len)",
+            "probe_semantics": "opaque UDP payload bytes at the relay adapter boundary; not a Quinn-encrypted packet capture",
+            "outer_udp_payload_limit_bytes": MAX_QUIC_UDP,
+            "directions": directions
+        });
+        println!("relay_socket_boundary_evidence={evidence}");
+    }
+}

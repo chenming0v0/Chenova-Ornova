@@ -117,6 +117,7 @@ impl MediaSendStream {
             WRITE_BUDGET + Duration::from_millis(100),
             &self.owner.cancel,
             &self.cancel,
+            false,
         )
         .and_then(|r| r);
         if outcome.is_err() {
@@ -144,8 +145,13 @@ impl MediaRecvStream {
         if self.eof {
             return Ok(None);
         }
-        let value =
-            runtime::receive_two(&mut self.events, timeout, &self.owner.cancel, &self.cancel)??;
+        let value = runtime::receive_two(
+            &mut self.events,
+            timeout,
+            &self.owner.cancel,
+            &self.cancel,
+            false,
+        )??;
         self.eof = value.is_none();
         Ok(value)
     }

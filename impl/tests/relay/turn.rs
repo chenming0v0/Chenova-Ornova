@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 mod support;
 use ornova::{
-    transport::relay::TurnAllocation, CancelHandle, DirectListener, DirectSession, Grant, Identity,
+    transport::relay::TurnAllocation, CancelHandle, DirectListener, DirectSession, Error, Grant,
+    Identity,
 };
 use std::{
     thread,
     time::{Duration, Instant},
 };
 use support::*;
+
+fn identity_tag(identity: &Identity) -> String {
+    identity
+        .public_key()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
 
 #[test]
 fn turn_two_mtls_identities_bidirectional_stream_and_1400_media() {
@@ -47,6 +58,118 @@ fn turn_two_mtls_identities_bidirectional_stream_and_1400_media() {
         released(address);
     }
 }
+
+#[test]
+fn turn_relay_socket_boundary_1452_1453_bidirectional() {
+    cloud();
+    let a = allocation(60);
+    let b = allocation(60);
+    let addresses = [a.local_addr(), b.local_addr()];
+    let host_identity = Identity::generate().unwrap();
+    let client_identity = Identity::generate().unwrap();
+    let host_identity_tag = identity_tag(&host_identity);
+    let client_identity_tag = identity_tag(&client_identity);
+    let invite = invitation(&host_identity, addresses[0]);
+    let host_key = host_identity.public_key();
+    let trust = client_identity
+        .transport_identity()
+        .unwrap()
+        .peer_trust(client_identity.public_key())
+        .unwrap();
+    let host_invite = invite.clone();
+    let pending = thread::spawn(move || {
+        a.accept(host_identity, host_invite, trust, addresses[1], WAIT)
+            .unwrap()
+    });
+    let mut c = b
+        .connect(
+            client_identity,
+            invite,
+            addresses[0],
+            [0x87; 16],
+            host_key,
+            WAIT,
+        )
+        .unwrap();
+    let mut h = pending.join().unwrap();
+    assert!(h.is_relay() && c.is_relay());
+    assert_eq!(h.local_addr().unwrap(), addresses[0]);
+    assert_eq!(c.local_addr().unwrap(), addresses[1]);
+    assert!(h.rtt() > Duration::ZERO && c.rtt() > Duration::ZERO);
+    let host = h.media().unwrap();
+    let client = c.media().unwrap();
+    wait(
+        || {
+            let host_size = host.max_datagram_size().unwrap();
+            host_size > 0 && client.max_datagram_size().unwrap() == host_size
+        },
+        WAIT,
+    );
+    let max_application_payload = host.max_datagram_size().unwrap();
+    assert_eq!(max_application_payload, 1414);
+    let mut at_host = host.take_datagrams().unwrap();
+    let mut at_client = client.take_datagrams().unwrap();
+
+    let client_payload = vec![0xC1; max_application_payload];
+    client.send_datagram(&client_payload).unwrap();
+    let client_received = at_host.read_datagram(WAIT).unwrap();
+    assert_eq!(client_received, client_payload);
+    assert!(matches!(
+        client.send_datagram(&vec![0xC1; max_application_payload + 1]),
+        Err(Error::DatagramTooLarge)
+    ));
+
+    let host_payload = vec![0xD1; max_application_payload];
+    host.send_datagram(&host_payload).unwrap();
+    let host_received = at_client.read_datagram(WAIT).unwrap();
+    assert_eq!(host_received, host_payload);
+    assert!(matches!(
+        host.send_datagram(&vec![0xD1; max_application_payload + 1]),
+        Err(Error::DatagramTooLarge)
+    ));
+
+    let evidence = serde_json::json!({
+        "schema": "ornova-relay-quic-session-v1",
+        "run_sha": std::env::var("GITHUB_SHA").expect("GitHub run SHA"),
+        "result": "passed",
+        "max_application_datagram_bytes": max_application_payload,
+        "rejected_application_datagram_bytes": max_application_payload + 1,
+        "directions": [
+            {
+                "name": "client_to_host",
+                "sender_identity": client_identity_tag.clone(),
+                "sender_relay_address": addresses[1].to_string(),
+                "relay_peer_address": addresses[0].to_string(),
+                "receiver_identity": host_identity_tag.clone(),
+                "receiver_relay_address": addresses[0].to_string(),
+                "accepted_application_bytes": client_payload.len(),
+                "received_application_bytes": client_received.len(),
+                "rejected_application_bytes": max_application_payload + 1,
+                "rejection": "DatagramTooLarge"
+            },
+            {
+                "name": "host_to_client",
+                "sender_identity": host_identity_tag,
+                "sender_relay_address": addresses[0].to_string(),
+                "relay_peer_address": addresses[1].to_string(),
+                "receiver_identity": client_identity_tag,
+                "receiver_relay_address": addresses[1].to_string(),
+                "accepted_application_bytes": host_payload.len(),
+                "received_application_bytes": host_received.len(),
+                "rejected_application_bytes": max_application_payload + 1,
+                "rejection": "DatagramTooLarge"
+            }
+        ]
+    });
+    println!("relay_quic_session_evidence={evidence}");
+
+    h.close().unwrap();
+    c.close().unwrap();
+    for address in addresses {
+        released(address);
+    }
+}
+
 #[test]
 fn turn_rejects_insufficient_peer_mtu_and_fragmenting_relay() {
     cloud();
@@ -80,6 +203,7 @@ fn turn_credentials_and_business_deadlines_fail_closed() {
 }
 #[test]
 fn turn_cancellation_and_drop_release_allocation() {
+    // local_addr是coturn分配的relay端口；600秒分配期内4秒释放可验证服务端回收。
     let a = allocation(30);
     let address = a.local_addr();
     a.cancel_handle().cancel();
@@ -128,10 +252,10 @@ fn turn_wrong_peer_cannot_enter_quic_even_with_same_identity() {
     c.close().unwrap();
 }
 #[test]
-fn turn_refresh_survives_credential_window_without_extending_media() {
-    // 云端coturn将本用例的分配上限缩至60秒；业务租约仍为100秒。
-    let a = allocation(100);
-    let b = allocation(100);
+fn turn_allocation_permission_channel_refresh_keeps_media_lease_independent() {
+    // 本用例的 hosted coturn 临时缩短三种标准状态期限，以便真实跨越刷新边界。
+    let a = allocation(360);
+    let b = allocation(360);
     let a_addr = a.local_addr();
     let b_addr = b.local_addr();
     let a_cancel = a.cancel_handle();
@@ -153,17 +277,27 @@ fn turn_refresh_survives_credential_window_without_extending_media() {
         .into_media()
         .unwrap();
     let h = pending.join().unwrap().into_media().unwrap();
-    let mut incoming = h.take_datagrams().unwrap();
+    let mut at_host = h.take_datagrams().unwrap();
+    let mut at_client = c.take_datagrams().unwrap();
     let started = Instant::now();
-    // 越过云端60秒Allocation上限后仍传输；100秒业务期限不靠TURN Refresh延长。
-    while started.elapsed() < Duration::from_secs(70) {
-        c.send_datagram(b"real-turn-refresh").unwrap();
-        assert_eq!(incoming.read_datagram(WAIT).unwrap(), b"real-turn-refresh");
+    // 345秒跨越60秒allocation、125秒permission及330秒ChannelBind期限。
+    // 持续双向媒体验证成熟TURN客户端刷新；360秒媒体租约仍须独立结束。
+    while started.elapsed() < Duration::from_secs(345) {
+        c.send_datagram(b"real-turn-refresh-forward").unwrap();
+        assert_eq!(
+            at_host.read_datagram(WAIT).unwrap(),
+            b"real-turn-refresh-forward"
+        );
+        h.send_datagram(b"real-turn-refresh-reverse").unwrap();
+        assert_eq!(
+            at_client.read_datagram(WAIT).unwrap(),
+            b"real-turn-refresh-reverse"
+        );
         thread::sleep(Duration::from_secs(1));
     }
     wait(
         || a_cancel.is_cancelled() && b_cancel.is_cancelled(),
-        Duration::from_secs(40),
+        Duration::from_secs(30),
     );
     assert!(c.send_datagram(b"expired").is_err());
     h.close().unwrap();
