@@ -296,11 +296,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             let mut bytes = vec![0; 2048];
-            let mut bufs = [IoSliceMut::new(&mut bytes)];
             let mut meta = [RecvMeta::default()];
             let mut context = Context::from_waker(Waker::noop());
-            let result = socket.poll_recv(&mut context, &mut bufs, &mut meta);
-            drop(bufs);
+            let result = {
+                let mut bufs = [IoSliceMut::new(&mut bytes)];
+                socket.poll_recv(&mut context, &mut bufs, &mut meta)
+            };
             match result {
                 Poll::Ready(Ok(count)) => {
                     assert_eq!(count, 1);
@@ -324,11 +325,12 @@ mod tests {
         let deadline = Instant::now() + duration;
         loop {
             let mut bytes = [0; 2048];
-            let mut bufs = [IoSliceMut::new(&mut bytes)];
             let mut meta = [RecvMeta::default()];
             let mut context = Context::from_waker(Waker::noop());
-            let result = socket.poll_recv(&mut context, &mut bufs, &mut meta);
-            drop(bufs);
+            let result = {
+                let mut bufs = [IoSliceMut::new(&mut bytes)];
+                socket.poll_recv(&mut context, &mut bufs, &mut meta)
+            };
             match result {
                 Poll::Ready(Ok(count)) => panic!("rejected datagram reached peer ({count})"),
                 Poll::Ready(Err(error)) => panic!("adapter receive failed: {error}"),
