@@ -384,7 +384,10 @@ mod tests {
             .expect_err("1453-byte adapter send must be rejected");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         let no_packet_window_ms = 100;
-        assert_no_packet(receiver.as_ref(), Duration::from_millis(no_packet_window_ms));
+        assert_no_packet(
+            receiver.as_ref(),
+            Duration::from_millis(no_packet_window_ms),
+        );
 
         json!({
             "name": name,
