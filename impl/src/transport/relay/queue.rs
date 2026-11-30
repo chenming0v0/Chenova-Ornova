@@ -438,6 +438,6 @@ mod tests {
             "outer_udp_payload_limit_bytes": MAX_QUIC_UDP,
             "directions": directions
         });
-        println!("relay_socket_boundary_evidence={evidence}");
+        println!("\nrelay_socket_boundary_evidence={evidence}");
     }
 }
