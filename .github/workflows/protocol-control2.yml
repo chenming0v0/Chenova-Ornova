@@ -203,15 +203,17 @@ jobs:
     needs: [branch-policy, lock, source, linux, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 55
-    env:
-      RELAY_OUT: ${{ runner.temp }}/ornova-turn-relay-121
-      COTURN_SOURCE_DIR: ${{ runner.temp }}/coturn-source-121
-      COTURN_PREFIX: ${{ runner.temp }}/coturn-install-121
-      COTURN_BUILD_LOG: ${{ runner.temp }}/ornova-turn-relay-121/coturn-build.log
     steps:
       - name: Initialize failure evidence
         shell: bash
+        env:
+          RELAY_OUT: ${{ runner.temp }}/ornova-turn-relay-121
+          COTURN_SOURCE_DIR: ${{ runner.temp }}/coturn-source-121
+          COTURN_PREFIX: ${{ runner.temp }}/coturn-install-121
+          COTURN_BUILD_LOG: ${{ runner.temp }}/ornova-turn-relay-121/coturn-build.log
         run: |
+          set -euo pipefail
+          printf 'RELAY_OUT=%s\nCOTURN_SOURCE_DIR=%s\nCOTURN_PREFIX=%s\nCOTURN_BUILD_LOG=%s\n' "$RELAY_OUT" "$COTURN_SOURCE_DIR" "$COTURN_PREFIX" "$COTURN_BUILD_LOG" >> "$GITHUB_ENV"
           mkdir -p "$RELAY_OUT"
           cat > "$RELAY_OUT/results.json" <<JSON
           {"result":"not-run","reason":"relay runner has not started","scenarios":[],"run_id":"$GITHUB_RUN_ID","run_attempt":$GITHUB_RUN_ATTEMPT,"sha":"$GITHUB_SHA"}
