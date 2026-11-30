@@ -125,7 +125,7 @@ impl DirectSession {
                 reply,
             })
             .map_err(|_| Error::Unavailable)?;
-        let outcome = runtime::receive(
+        let outcome = runtime::receive_ready(
             &mut result,
             framing::WRITE_BUDGET + Duration::from_millis(100),
             &self.cancel,

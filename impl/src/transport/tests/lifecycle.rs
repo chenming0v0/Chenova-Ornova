@@ -377,7 +377,11 @@ fn blocked_partial_write_closes_connection_instead_of_appending_another_frame() 
         .unwrap()
         .unwrap();
     let mut session = DirectSession::new(parts, owner, cancel);
-    assert!(matches!(session.send(&[4; 512]), Err(Error::Timeout)));
+    let outcome = session.send(&[4; 512]);
+    assert!(
+        matches!(&outcome, Err(Error::Timeout)),
+        "partial write send result: {outcome:?}"
+    );
     assert!(session.send(b"cannot append").is_err());
     session.close().unwrap();
     server.join().unwrap();
