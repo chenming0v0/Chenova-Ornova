@@ -99,10 +99,8 @@ fn turn_relay_socket_boundary_1452_1453_bidirectional() {
     let host = h.media().unwrap();
     let client = c.media().unwrap();
     wait(
-        || {
-            let host_size = host.max_datagram_size().unwrap();
-            host_size > 0 && client.max_datagram_size().unwrap() == host_size
-        },
+        || host.max_datagram_size().unwrap() == 1414
+            && client.max_datagram_size().unwrap() == 1414,
         WAIT,
     );
     let max_application_payload = host.max_datagram_size().unwrap();
