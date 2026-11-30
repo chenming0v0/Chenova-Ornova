@@ -31,7 +31,9 @@ pub(crate) struct SessionParts {
     connection: quinn::Connection,
     relayed: bool,
     commands: mpsc::Sender<Command>,
-    events: mpsc::Receiver<Result<Vec<u8>>>,
+    events: mpsc::Receiver<Vec<u8>>,
+    terminal: mpsc::Receiver<Error>,
+    pending_terminal: Option<Error>,
     local: SocketAddr,
     peer: [u8; 32],
     session: [u8; 16],
@@ -134,7 +136,13 @@ impl DirectSession {
         outcome?
     }
     pub fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>> {
-        runtime::receive_session_event(&mut self.parts.events, timeout, &self.cancel)
+        runtime::receive_session_event(
+            &mut self.parts.events,
+            &mut self.parts.terminal,
+            &mut self.parts.pending_terminal,
+            timeout,
+            &self.cancel,
+        )
     }
     pub fn close(&mut self) -> Result<()> {
         self.owner.stop()
@@ -143,13 +151,15 @@ impl DirectSession {
 type SessionChannels = (
     SessionParts,
     mpsc::Receiver<Command>,
-    mpsc::Sender<Result<Vec<u8>>>,
+    mpsc::Sender<Vec<u8>>,
+    mpsc::Sender<Error>,
     Option<media_driver::Driver>,
 );
 
 pub(crate) fn channels(established: &Established, endpoint: &quinn::Endpoint) -> SessionChannels {
     let (commands, receiver) = mpsc::channel(8);
     let (events, incoming) = mpsc::channel(64);
+    let (terminal, terminal_incoming) = mpsc::channel(1);
     let (media, driver) = if established.grant == Grant::MediaSession {
         let (parts, driver) = media_driver::channels();
         (Some(parts), Some(driver))
@@ -162,6 +172,8 @@ pub(crate) fn channels(established: &Established, endpoint: &quinn::Endpoint) ->
             relayed: false,
             commands,
             events: incoming,
+            terminal: terminal_incoming,
+            pending_terminal: None,
             local: endpoint.local_addr().expect("活跃 Endpoint 有本地地址"),
             peer: established.peer,
             session: established.session,
@@ -170,13 +182,15 @@ pub(crate) fn channels(established: &Established, endpoint: &quinn::Endpoint) ->
         },
         receiver,
         events,
+        terminal,
         driver,
     )
 }
 pub(crate) async fn serve_diagnostic(
     mut established: Established,
     mut commands: mpsc::Receiver<Command>,
-    events: mpsc::Sender<Result<Vec<u8>>>,
+    events: mpsc::Sender<Vec<u8>>,
+    terminal: mpsc::Sender<Error>,
 ) {
     // 两个长生命周期 future 保持半帧进度；外部轮询只读取已经完成的事件。
     let reader = async {
@@ -185,7 +199,7 @@ pub(crate) async fn serve_diagnostic(
                 Ok(bytes) => bytes,
                 Err(error) => break Err(error),
             };
-            if events.send(Ok(bytes)).await.is_err() {
+            if events.send(bytes).await.is_err() {
                 if established.grant == Grant::MediaSession {
                     std::future::pending::<()>().await;
                 }
@@ -217,20 +231,22 @@ pub(crate) async fn serve_diagnostic(
         established.connection.close(0u32.into(), b"closed");
     }
     if let Err(error) = result {
-        let _ = events.try_send(Err(error));
+        // 每个会话只发布一次终态，独立容量不受 payload FIFO 背压影响。
+        let _ = terminal.send(error).await;
     }
 }
 
 pub(crate) async fn serve(
     established: Established,
     commands: mpsc::Receiver<Command>,
-    events: mpsc::Sender<Result<Vec<u8>>>,
+    events: mpsc::Sender<Vec<u8>>,
+    terminal: mpsc::Sender<Error>,
     driver: Option<media_driver::Driver>,
 ) {
     if let Some(driver) = driver {
         // 授权stream保留诊断兼容能力；媒体句柄转移后丢弃诊断消费者不会终止媒体。
         let connection = established.connection.clone();
-        let diagnostic = serve_diagnostic(established, commands, events);
+        let diagnostic = serve_diagnostic(established, commands, events, terminal);
         tokio::pin!(diagnostic);
         let media = media_driver::serve(connection.clone(), driver);
         tokio::pin!(media);
@@ -240,6 +256,6 @@ pub(crate) async fn serve(
         }
         connection.close(0u32.into(), b"closed");
     } else {
-        serve_diagnostic(established, commands, events).await;
+        serve_diagnostic(established, commands, events, terminal).await;
     }
 }

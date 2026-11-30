@@ -93,13 +93,13 @@ impl RuntimeOwner {
                             };
                             match result {
                                 Ok(established) => {
-                                    let (parts, commands, events, media) =
+                                    let (parts, commands, events, terminal, media) =
                                         session::channels(&established, &endpoint);
                                     if ready.send(Ok(parts)).await.is_ok() {
                                         tokio::select! {
                                             biased;
                                             _ = signal.cancelled() => {},
-                                            _ = session::serve(established, commands, events, media) => {},
+                                            _ = session::serve(established, commands, events, terminal, media) => {},
                                         }
                                     }
                                 }
@@ -169,35 +169,80 @@ pub(crate) fn receive_two<T>(
     operation: &CancelHandle,
     prefer_ready: bool,
 ) -> Result<T> {
-    receive_two_with_terminal(receiver, timeout, cancel, operation, prefer_ready, None)
+    receive_two_inner(receiver, timeout, cancel, operation, prefer_ready)
 }
 
 pub(crate) fn receive_session_event<T>(
-    receiver: &mut queue::Receiver<Result<T>>,
+    receiver: &mut queue::Receiver<T>,
+    terminal: &mut queue::Receiver<Error>,
+    pending_terminal: &mut Option<Error>,
     timeout: Duration,
     cancel: &CancelHandle,
 ) -> Result<T> {
-    receive_two_with_terminal(
-        receiver,
-        timeout,
-        cancel,
-        cancel,
-        false,
-        Some(is_closed_event::<T>),
-    )?
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(Error::InvalidInput)?;
+    let waker = Waker::from(Arc::new(WaitingThread(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    loop {
+        if cancel.is_cancelled() && pending_terminal.is_none() {
+            match terminal.try_recv() {
+                Ok(error) => *pending_terminal = Some(error),
+                Err(_) => return Err(Error::Cancelled),
+            }
+        }
+        match receiver.poll_recv(&mut context) {
+            Poll::Ready(Some(value)) => return Ok(value),
+            Poll::Ready(None) => {
+                if pending_terminal.is_none() {
+                    if let Ok(error) = terminal.try_recv() {
+                        *pending_terminal = Some(error);
+                    }
+                }
+                if let Some(error) = pending_terminal.take() {
+                    return Err(error);
+                }
+                return if cancel.is_cancelled() {
+                    Err(Error::Cancelled)
+                } else {
+                    Err(Error::Closed)
+                };
+            }
+            Poll::Pending => {}
+        }
+        if pending_terminal.is_none() {
+            if let Poll::Ready(Some(error)) = terminal.poll_recv(&mut context) {
+                *pending_terminal = Some(error);
+                // 终态由同一生产者在全部已接受 payload 后发布，再检查一次 FIFO。
+                continue;
+            }
+        }
+        if let Some(error) = pending_terminal.take() {
+            return Err(error);
+        }
+        if cancel.is_cancelled() {
+            match terminal.try_recv() {
+                Ok(error) => {
+                    *pending_terminal = Some(error);
+                    continue;
+                }
+                Err(_) => return Err(Error::Cancelled),
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
+        }
+        thread::park_timeout(remaining.min(Duration::from_millis(2)));
+    }
 }
 
-fn is_closed_event<T>(event: &Result<T>) -> bool {
-    matches!(event, Err(Error::Closed))
-}
-
-fn receive_two_with_terminal<T>(
+fn receive_two_inner<T>(
     receiver: &mut queue::Receiver<T>,
     timeout: Duration,
     cancel: &CancelHandle,
     operation: &CancelHandle,
     prefer_ready: bool,
-    terminal: Option<fn(&T) -> bool>,
 ) -> Result<T> {
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -206,14 +251,6 @@ fn receive_two_with_terminal<T>(
     let mut context = Context::from_waker(&waker);
     loop {
         if !prefer_ready && (cancel.is_cancelled() || operation.is_cancelled()) {
-            if let Some(is_terminal) = terminal {
-                // 会话终态先入队再触发取消；这里只检查现有队列，不等待后续事件。
-                while let Ok(value) = receiver.try_recv() {
-                    if is_terminal(&value) {
-                        return Ok(value);
-                    }
-                }
-            }
             return Err(Error::Cancelled);
         }
         match receiver.poll_recv(&mut context) {
@@ -241,5 +278,188 @@ impl Wake for WaitingThread {
     }
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.unpark();
+    }
+}
+
+#[cfg(test)]
+mod session_event_tests {
+    use super::*;
+
+    #[test]
+    fn full_payload_queue_keeps_fifo_before_out_of_band_closed_terminal() {
+        let (event_tx, mut events) = queue::channel(2);
+        let (terminal_tx, mut terminal) = queue::channel(1);
+        let cancel = CancelHandle::new();
+        let mut pending_terminal = None;
+        event_tx.try_send(b"first".to_vec()).unwrap();
+        event_tx.try_send(b"second".to_vec()).unwrap();
+        assert!(matches!(
+            event_tx.try_send(b"overflow".to_vec()),
+            Err(queue::error::TrySendError::Full(_))
+        ));
+        terminal_tx.try_send(Error::Closed).unwrap();
+        cancel.cancel();
+
+        assert_eq!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .unwrap(),
+            b"first".to_vec()
+        );
+        assert_eq!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .unwrap(),
+            b"second".to_vec()
+        );
+        assert!(matches!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            ),
+            Err(Error::Closed)
+        ));
+    }
+
+    #[test]
+    fn empty_payload_queue_returns_remote_closed_terminal() {
+        let (_event_tx, mut events) = queue::channel::<Vec<u8>>(1);
+        let (terminal_tx, mut terminal) = queue::channel(1);
+        let cancel = CancelHandle::new();
+        let mut pending_terminal = None;
+        terminal_tx.try_send(Error::Closed).unwrap();
+        cancel.cancel();
+
+        assert!(matches!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            ),
+            Err(Error::Closed)
+        ));
+    }
+
+    #[test]
+    fn remote_non_closed_terminal_is_preserved() {
+        let (_event_tx, mut events) = queue::channel::<Vec<u8>>(1);
+        let (terminal_tx, mut terminal) = queue::channel(1);
+        let cancel = CancelHandle::new();
+        let mut pending_terminal = None;
+        terminal_tx.try_send(Error::SessionExpired).unwrap();
+
+        assert!(matches!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            ),
+            Err(Error::SessionExpired)
+        ));
+    }
+
+    #[test]
+    fn local_cancel_without_terminal_is_bounded_and_leaves_payload_queued() {
+        let (event_tx, mut events) = queue::channel(1);
+        let (_terminal_tx, mut terminal) = queue::channel(1);
+        let cancel = CancelHandle::new();
+        let mut pending_terminal = None;
+        event_tx.try_send(b"queued".to_vec()).unwrap();
+        cancel.cancel();
+        let started = Instant::now();
+
+        assert!(matches!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(events.try_recv().unwrap(), b"queued".to_vec());
+    }
+
+    #[test]
+    fn empty_session_event_receive_times_out() {
+        let (_event_tx, mut events) = queue::channel::<Vec<u8>>(1);
+        let (_terminal_tx, mut terminal) = queue::channel(1);
+        let cancel = CancelHandle::new();
+        let mut pending_terminal = None;
+
+        assert!(matches!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::ZERO,
+                &cancel,
+            ),
+            Err(Error::Timeout)
+        ));
+    }
+
+    #[test]
+    fn normal_payloads_remain_fifo_and_closed_channels_stay_closed() {
+        let (event_tx, mut events) = queue::channel(2);
+        let (terminal_tx, mut terminal) = queue::channel(1);
+        let cancel = CancelHandle::new();
+        let mut pending_terminal = None;
+        event_tx.try_send(b"first".to_vec()).unwrap();
+        event_tx.try_send(b"second".to_vec()).unwrap();
+
+        assert_eq!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .unwrap(),
+            b"first".to_vec()
+        );
+        assert_eq!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .unwrap(),
+            b"second".to_vec()
+        );
+        drop(event_tx);
+        drop(terminal_tx);
+        assert!(matches!(
+            receive_session_event(
+                &mut events,
+                &mut terminal,
+                &mut pending_terminal,
+                Duration::from_secs(1),
+                &cancel,
+            ),
+            Err(Error::Closed)
+        ));
     }
 }

@@ -280,7 +280,10 @@ jobs:
           make -j"$(nproc)" 2>&1 | tee -a "$COTURN_BUILD_LOG"
           make install 2>&1 | tee -a "$COTURN_BUILD_LOG"
           test -x "$COTURN_PREFIX/bin/turnserver"
-          "$COTURN_PREFIX/bin/turnserver" -V 2>&1 | tee "$RELAY_OUT/coturn-version.txt"
+          timeout --signal=TERM --kill-after=5s 20s \
+            "$COTURN_PREFIX/bin/turnserver" --version 2>&1 \
+            | tee "$RELAY_OUT/coturn-version.txt"
+          printf '%s\n' "$ORNOVA_COTURN_SOURCE_VERSION" | cmp - "$RELAY_OUT/coturn-version.txt"
           echo "COTURN_BIN=$COTURN_PREFIX/bin/turnserver" >> "$GITHUB_ENV"
       - name: Run real TURN suite in isolated hosted network namespace
         shell: bash
