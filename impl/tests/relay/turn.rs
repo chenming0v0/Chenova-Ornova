@@ -158,7 +158,7 @@ fn turn_relay_socket_boundary_1452_1453_bidirectional() {
             }
         ]
     });
-    println!("relay_quic_session_evidence={evidence}");
+    println!("\nrelay_quic_session_evidence={evidence}");
 
     h.close().unwrap();
     c.close().unwrap();
