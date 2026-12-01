@@ -7,7 +7,10 @@ use std::{
 
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 const XOR_ADDRESS: u16 = 0x0020;
+const USERNAME: u16 = 0x0006;
 const FINGERPRINT: u16 = 0x8028;
+const MAX_PUNCH_PACKET: usize = 576;
+const MAX_STUN_USERNAME: usize = 513;
 pub const SEND_TIMES_MS: [u64; 7] = [0, 500, 1500, 3500, 7500, 15500, 31500];
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(39500);
 
@@ -39,6 +42,23 @@ pub fn encode_binding_indication(transaction_id: [u8; 12]) -> Vec<u8> {
 }
 pub fn encode_binding_request(transaction_id: [u8; 12]) -> Vec<u8> {
     fingerprint(header(0x0001, transaction_id))
+}
+
+/// 将短效PunchGrant票据作为STUN USERNAME发送；不会在客户端解析或验证票据。
+pub fn encode_binding_request_with_username(
+    transaction_id: [u8; 12],
+    username: &str,
+) -> Result<Vec<u8>> {
+    if username.is_empty() || username.len() > MAX_STUN_USERNAME {
+        return Err(Error::InvalidInput);
+    }
+    let mut packet = header(0x0001, transaction_id);
+    attribute(&mut packet, USERNAME, username.as_bytes());
+    let packet = fingerprint(packet);
+    if packet.len() > MAX_PUNCH_PACKET {
+        return Err(Error::InvalidInput);
+    }
+    Ok(packet)
 }
 pub fn encode_binding_success(transaction_id: [u8; 12], address: SocketAddr) -> Vec<u8> {
     let mut packet = header(0x0101, transaction_id);
@@ -195,19 +215,59 @@ pub fn discover_cancellable(
     budget: Duration,
     cancel: &crate::CancelHandle,
 ) -> Result<SocketAddr> {
+    discover_cancellable_inner(socket, server, budget, None, cancel)
+}
+
+pub fn discover_with_username(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    username: &str,
+    budget: Duration,
+) -> Result<SocketAddr> {
+    discover_cancellable_with_username(
+        socket,
+        server,
+        username,
+        budget,
+        &crate::CancelHandle::new(),
+    )
+}
+
+pub fn discover_cancellable_with_username(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    username: &str,
+    budget: Duration,
+    cancel: &crate::CancelHandle,
+) -> Result<SocketAddr> {
+    discover_cancellable_inner(socket, server, budget, Some(username), cancel)
+}
+
+fn discover_cancellable_inner(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    budget: Duration,
+    username: Option<&str>,
+    cancel: &crate::CancelHandle,
+) -> Result<SocketAddr> {
     let old_timeout = socket.read_timeout()?;
-    let result = discover_inner(socket, server, budget, cancel);
+    let result = discover_inner(socket, server, budget, username, cancel);
     socket.set_read_timeout(old_timeout)?;
     result
 }
+
 fn discover_inner(
     socket: &UdpSocket,
     server: SocketAddr,
     budget: Duration,
+    username: Option<&str>,
     cancel: &crate::CancelHandle,
 ) -> Result<SocketAddr> {
     let id = random()?;
-    let request = encode_binding_request(id);
+    let request = match username {
+        Some(value) => encode_binding_request_with_username(id, value),
+        None => Ok(encode_binding_request(id)),
+    }?;
     let start = Instant::now();
     let limit = budget.min(DEFAULT_TIMEOUT);
     let mut next = 0;
