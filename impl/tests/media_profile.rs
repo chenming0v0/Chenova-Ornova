@@ -8,7 +8,11 @@ use std::{net::UdpSocket, thread, time::Duration};
 
 const WAIT: Duration = Duration::from_secs(5);
 use MediaControlProfile::{Legacy, StreamV2};
-const MATRIX: [(MediaControlProfile, MediaControlProfile, MediaControlProfile); 4] = [
+const MATRIX: [(
+    MediaControlProfile,
+    MediaControlProfile,
+    MediaControlProfile,
+); 4] = [
     (Legacy, Legacy, Legacy),
     (Legacy, StreamV2, Legacy),
     (StreamV2, Legacy, Legacy),
@@ -224,11 +228,9 @@ fn candidates_and_ticketed_punch_keep_socket_and_negotiated_profile() {
 #[test]
 fn old_manual_and_candidates_apis_remain_legacy_against_opt_in_peers() {
     assert_eq!(MediaControlProfile::default(), Legacy);
-    for (host_profile, client_profile) in [
-        (None, None),
-        (None, Some(StreamV2)),
-        (Some(StreamV2), None),
-    ] {
+    for (host_profile, client_profile) in
+        [(None, None), (None, Some(StreamV2)), (Some(StreamV2), None)]
+    {
         let (host, client) = manual_pair(host_profile, client_profile, Grant::MediaSession);
         check_media_pair(host, client, Legacy);
         let (host, client) = candidates_pair(host_profile, client_profile, true);

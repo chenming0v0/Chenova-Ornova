@@ -278,7 +278,11 @@ fn media_profile_real_tls_matrix_keeps_enrollment_and_diagnostic_alpn() {
                     let server = endpoint(Some(
                         tls::server_with_grant_profile(
                             &host,
-                            if enrollment { None } else { Some(&client_trust) },
+                            if enrollment {
+                                None
+                            } else {
+                                Some(&client_trust)
+                            },
                             grant,
                             host_profile,
                         )
@@ -299,11 +303,12 @@ fn media_profile_real_tls_matrix_keeps_enrollment_and_diagnostic_alpn() {
                             &host_trust.name,
                         )
                         .unwrap();
-                    let (client_connection, host_connection) = tokio::time::timeout(BUDGET, async {
-                        tokio::join!(connecting, async { server.accept().await.unwrap().await })
-                    })
-                    .await
-                    .unwrap();
+                    let (client_connection, host_connection) =
+                        tokio::time::timeout(BUDGET, async {
+                            tokio::join!(connecting, async { server.accept().await.unwrap().await })
+                        })
+                        .await
+                        .unwrap();
                     let client_connection = client_connection.unwrap();
                     let host_connection = host_connection.unwrap();
                     let v2 = grant == Grant::MediaSession
@@ -424,7 +429,10 @@ fn media_profile_v2_tls_does_not_bypass_authorization_or_cancelled_accept() {
         StreamV2,
     )
     .unwrap();
-    assert!(matches!(listener.accept(Duration::ZERO), Err(Error::Timeout)));
+    assert!(matches!(
+        listener.accept(Duration::ZERO),
+        Err(Error::Timeout)
+    ));
     runtime().block_on(async {
         let sender = endpoint(None);
         let peer = trust(&host);
@@ -450,7 +458,10 @@ fn media_profile_v2_tls_does_not_bypass_authorization_or_cancelled_accept() {
                 .unwrap()
                 .is_err()
         );
-        assert!(matches!(listener.accept(Duration::ZERO), Err(Error::Timeout)));
+        assert!(matches!(
+            listener.accept(Duration::ZERO),
+            Err(Error::Timeout)
+        ));
         // 拒绝没有消费邀请；下一条 TLS 成功后仍需 Authorize，取消不能返回 Session。
         let pending = sender
             .connect_with(config, address, &peer.name)
