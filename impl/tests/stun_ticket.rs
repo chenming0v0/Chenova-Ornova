@@ -14,12 +14,13 @@ fn onexus_grant_is_username_with_rfc_padding_and_fingerprint_under_576_bytes() {
     assert_eq!(packet.len(), 528);
     assert_eq!(
         &packet[..20],
-        &[
-            0, 1, 1, 0xfc, 0x21, 0x12, 0xa4, 0x42, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-        ]
+        &[0, 1, 1, 0xfc, 0x21, 0x12, 0xa4, 0x42, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,]
     );
     assert_eq!(u16::from_be_bytes([packet[20], packet[21]]), 0x0006);
-    assert_eq!(u16::from_be_bytes([packet[22], packet[23]]) as usize, TICKET.len());
+    assert_eq!(
+        u16::from_be_bytes([packet[22], packet[23]]) as usize,
+        TICKET.len()
+    );
     assert_eq!(&packet[24..24 + TICKET.len()], TICKET.as_bytes());
     let fingerprint = 24 + ((TICKET.len() + 3) & !3);
     assert_eq!(packet[24 + TICKET.len()], 0);
@@ -28,11 +29,7 @@ fn onexus_grant_is_username_with_rfc_padding_and_fingerprint_under_576_bytes() {
         0x8028
     );
     let expected = crc32fast::hash(&packet[..fingerprint]) ^ 0x5354_554e;
-    let actual = u32::from_be_bytes(
-        packet[fingerprint + 4..fingerprint + 8]
-            .try_into()
-            .unwrap(),
-    );
+    let actual = u32::from_be_bytes(packet[fingerprint + 4..fingerprint + 8].try_into().unwrap());
     assert_eq!(actual, expected);
     assert_eq!(packet.len(), fingerprint + 8);
     assert!(packet.len() <= 576);
@@ -58,7 +55,9 @@ fn same_socket_retries_ticket_and_ignores_wrong_source_and_transaction() {
     let original_timeout = Duration::from_millis(432);
     socket.set_read_timeout(Some(original_timeout)).unwrap();
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-    server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let server_address = server.local_addr().unwrap();
     let fixture = thread::spawn(move || {
         let mut buffer = [0; 1200];
@@ -100,7 +99,9 @@ fn cancelled_ticket_discovery_restores_existing_socket_timeout() {
     let original_timeout = Duration::from_millis(432);
     socket.set_read_timeout(Some(original_timeout)).unwrap();
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-    server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let target = server.local_addr().unwrap();
     let cancel = CancelHandle::new();
     let signal = cancel.clone();
