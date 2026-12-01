@@ -3,9 +3,9 @@ name: Ornova control2
 
 on:
   push:
-    branches: [dev2, main2]
+    branches: [dev, main]
   pull_request:
-    branches: [main2]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -33,7 +33,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           if [ "$EVENT" = pull_request ]; then
-            test "$HEAD_REF" = dev2
+            test "$HEAD_REF" = dev
             test "$HEAD_REPOSITORY" = "$REPOSITORY"
           fi
 
