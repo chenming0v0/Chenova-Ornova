@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+mod loss;
 mod support;
 use ornova::{
     transport::relay::TurnAllocation, CancelHandle, DirectListener, DirectSession, Error, Grant,
@@ -304,19 +305,7 @@ fn turn_allocation_permission_channel_refresh_keeps_media_lease_independent() {
 }
 #[test]
 fn turn_server_loss_closes_quic_and_bridge() {
-    let (mut h, mut c, _) = pair(100);
-    let pid = std::env::var("ORNOVA_TEST_TURN_PID").unwrap();
-    assert!(std::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .unwrap()
-        .success());
-    wait(
-        || h.cancel_handle().is_cancelled() && c.cancel_handle().is_cancelled(),
-        Duration::from_secs(75),
-    );
-    h.close().unwrap();
-    c.close().unwrap();
+    loss::server_loss_closes_quic_and_bridge();
 }
 #[test]
 fn direct_media_regression_still_uses_native_udp() {

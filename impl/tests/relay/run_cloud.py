@@ -12,6 +12,7 @@ import tempfile
 import time
 
 BOUNDARY_CASE = "turn_relay_socket_boundary_1452_1453_bidirectional"
+LOSS_CASE = "turn_server_loss_closes_quic_and_bridge"
 CASES = [
     "turn_two_mtls_identities_bidirectional_stream_and_1400_media",
     BOUNDARY_CASE,
@@ -20,7 +21,7 @@ CASES = [
     "turn_cancellation_and_drop_release_allocation",
     "turn_wrong_peer_cannot_enter_quic_even_with_same_identity",
     "turn_allocation_permission_channel_refresh_keeps_media_lease_independent",
-    "turn_server_loss_closes_quic_and_bridge",
+    LOSS_CASE,
     "direct_media_regression_still_uses_native_udp",
 ]
 
@@ -210,6 +211,47 @@ def parse_boundary_evidence(text, run_sha):
     }
 
 
+def parse_loss_evidence(text, run_sha, pid):
+    evidence = _json_evidence_line(text, "turn_loss_evidence=")
+    assert evidence["schema"] == "ornova-turn-loss-v1"
+    assert evidence["run_sha"] == run_sha
+    assert evidence["result"] == "passed"
+    assert evidence["pid"] == pid
+    assert evidence["signal"] == "SIGTERM"
+    assert evidence["process_state_after_signal"] in {"Z", "X", "absent"}
+    assert evidence["budget_ms"] == 75_000
+    exit_ms = evidence["process_exit_ms"]
+    probes_ms = evidence["probes_submitted_ms"]
+    assert type(exit_ms) is int and 0 <= exit_ms < 5_000
+    assert type(probes_ms) is int and exit_ms <= probes_ms < 75_000
+    for side in ("host", "client"):
+        assert evidence[f"{side}_probe"] in {"queued", "already_cancelled"}
+        submissions = evidence[f"{side}_probe_submissions"]
+        assert type(submissions) is int and submissions >= 1
+        cancelled_ms = evidence[f"{side}_cancel_ms"]
+        assert type(cancelled_ms) is int and probes_ms <= cancelled_ms < 75_000
+        assert evidence[f"{side}_media_closed"] is True
+        assert evidence[f"{side}_send_rejected"] is True
+    return evidence
+
+
+def cleanup_coturn(process, scenario):
+    # 先记录真实退出状态，再做兜底清理；不能把 cleanup 的 kill 当作场景已断线。
+    state = {"pid": process.pid, "returncode_before_cleanup": process.poll(),
+             "cleanup_sigterm_sent": False, "cleanup_sigkill_sent": False}
+    scenario["coturn_process"] = state
+    if state["returncode_before_cleanup"] is None:
+        state["cleanup_sigterm_sent"] = True
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            state["cleanup_sigkill_sent"] = True
+            process.kill()
+            process.wait(timeout=5)
+    state["returncode_after_cleanup"] = process.returncode
+
+
 def main():
     if (os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
@@ -234,6 +276,7 @@ def main():
               "network_namespace": network_namespace,
               "host_network_namespace": host_network_namespace,
               "turn_test_sha256": sha256_file(root / "impl/tests/relay/turn.rs"),
+              "turn_loss_source_sha256": sha256_file(root / "impl/tests/relay/loss.rs"),
               "relay_socket_source_sha256": sha256_file(
                   root / "impl/src/transport/relay/queue.rs"
               ),
@@ -336,16 +379,19 @@ def main():
                         scenario["boundary_evidence"] = parse_boundary_evidence(
                             text, report["sha"]
                         )
+                    if name == LOSS_CASE:
+                        scenario["loss_evidence"] = parse_loss_evidence(
+                            text, report["sha"], process.pid
+                        )
+                        assert process.poll() == 0, "SIGTERM 场景结束前 coturn 必须正常退出"
                     scenario["result"] = "passed"
+                except BaseException:
+                    scenario["result"] = "failed"
+                    raise
                 finally:
                     try:
                         if process is not None:
-                            process.terminate()
-                            try:
-                                process.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                process.kill()
-                                process.wait(timeout=5)
+                            cleanup_coturn(process, scenario)
                     finally:
                         private_log = directory / "private-turn.log"
                         for field, source, destination, log_kind, fallback in (
