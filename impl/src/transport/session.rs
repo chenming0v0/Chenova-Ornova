@@ -2,7 +2,7 @@
 use super::{
     framing, media, media_driver,
     runtime::{self, RuntimeOwner},
-    CancelHandle, Grant,
+    CancelHandle, Grant, MediaControlProfile,
 };
 use crate::{
     identity::{device_id, hex},
@@ -22,6 +22,7 @@ pub(crate) struct Established {
     pub peer: [u8; 32],
     pub session: [u8; 16],
     pub grant: Grant,
+    pub media_control_profile: MediaControlProfile,
 }
 pub(crate) struct Command {
     payload: Vec<u8>,
@@ -38,6 +39,7 @@ pub(crate) struct SessionParts {
     peer: [u8; 32],
     session: [u8; 16],
     grant: Grant,
+    media_control_profile: MediaControlProfile,
     media: Option<media::Parts>,
 }
 pub struct DirectSession {
@@ -63,10 +65,11 @@ impl DirectSession {
             runtime: Mutex::new(owner),
             cancel: cancel.clone(),
         });
+        let profile = parts.media_control_profile;
         let media = parts
             .media
             .take()
-            .map(|parts| media::MediaSession::new(parts, owner.clone()));
+            .map(|parts| media::MediaSession::new(parts, owner.clone(), profile));
         Self {
             parts,
             owner,
@@ -85,6 +88,10 @@ impl DirectSession {
     }
     pub fn grant(&self) -> Grant {
         self.parts.grant
+    }
+    /// 返回正式 TLS 实际选中的媒体控制协议；诊断会话始终为 Legacy。
+    pub fn media_control_profile(&self) -> MediaControlProfile {
+        self.parts.media_control_profile
     }
     pub fn media(&self) -> Result<media::MediaSession> {
         self.media.clone().ok_or(Error::AuthorizationDenied)
@@ -178,6 +185,7 @@ pub(crate) fn channels(established: &Established, endpoint: &quinn::Endpoint) ->
             peer: established.peer,
             session: established.session,
             grant: established.grant,
+            media_control_profile: established.media_control_profile,
             media,
         },
         receiver,

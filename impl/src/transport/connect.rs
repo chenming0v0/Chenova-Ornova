@@ -4,7 +4,7 @@ use super::{
     framing,
     runtime::{self, RuntimeOwner},
     session::Established,
-    tls, CancelHandle, DirectSession, Grant,
+    tls, CancelHandle, DirectSession, Grant, MediaControlProfile,
 };
 use crate::{
     identity::{device_id, hex, random_id},
@@ -59,6 +59,26 @@ impl DirectSession {
         cancel: CancelHandle,
         grant: Grant,
     ) -> Result<Self> {
+        Self::connect_with_grant_profile_cancellable(
+            identity,
+            invite,
+            timeout,
+            expected_peer,
+            cancel,
+            grant,
+            MediaControlProfile::Legacy,
+        )
+    }
+    /// 显式选择媒体控制支持范围；实际结果由会话 getter 返回。
+    pub fn connect_with_grant_profile_cancellable(
+        identity: Identity,
+        invite: &str,
+        timeout: Duration,
+        expected_peer: Option<[u8; 32]>,
+        cancel: CancelHandle,
+        grant: Grant,
+        profile: MediaControlProfile,
+    ) -> Result<Self> {
         let invite = Invitation::from_uri(invite)?;
         let address = invite
             .candidates()
@@ -89,6 +109,7 @@ impl DirectSession {
             cancel,
             false,
             grant,
+            profile,
         )
     }
     // 候选地址不构成认证；标准 TLS 校验成功后才发送业务凭据。
@@ -135,6 +156,7 @@ impl DirectSession {
             cancel,
             true,
             Grant::DiagnosticEcho,
+            MediaControlProfile::Legacy,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -172,6 +194,33 @@ impl DirectSession {
         cancel: CancelHandle,
         grant: Grant,
     ) -> Result<Self> {
+        Self::connect_candidates_with_grant_profile_cancellable(
+            identity,
+            invite,
+            socket,
+            candidates,
+            session,
+            timeout,
+            expected_peer,
+            cancel,
+            grant,
+            MediaControlProfile::Legacy,
+        )
+    }
+    /// 复用候选探测使用的 socket，profile 只影响正式 TLS 的 ALPN。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_candidates_with_grant_profile_cancellable(
+        identity: Identity,
+        invite: Invitation,
+        socket: UdpSocket,
+        candidates: Vec<SocketAddr>,
+        session: [u8; 16],
+        timeout: Duration,
+        expected_peer: Option<[u8; 32]>,
+        cancel: CancelHandle,
+        grant: Grant,
+        profile: MediaControlProfile,
+    ) -> Result<Self> {
         connect(
             identity,
             invite,
@@ -183,6 +232,7 @@ impl DirectSession {
             cancel,
             true,
             grant,
+            profile,
         )
     }
 }
@@ -198,6 +248,7 @@ fn connect(
     cancel: CancelHandle,
     coordinated: bool,
     grant: Grant,
+    profile: MediaControlProfile,
 ) -> Result<DirectSession> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -234,7 +285,7 @@ fn connect(
             let operation = async {
                 tokio::time::timeout(
                     budget,
-                    establish(endpoint, identity, invite, candidates, session),
+                    establish(endpoint, identity, invite, candidates, session, profile),
                 )
                 .await
                 .map_err(|_| {
@@ -292,12 +343,13 @@ pub(super) async fn establish(
     invite: Invitation,
     candidates: Vec<SocketAddr>,
     session: [u8; 16],
+    profile: MediaControlProfile,
 ) -> Result<Established> {
     let trust = invite.peer_trust()?;
     let enrollment = invite.auth_mode() == "enroll_then_mtls";
     let first = select_path(
         &endpoint,
-        tls::client_with_grant(&identity, &trust, enrollment, invite.grant())?,
+        tls::client_with_grant_profile(&identity, &trust, enrollment, invite.grant(), profile)?,
         &candidates,
         &trust.name,
     )
@@ -326,7 +378,7 @@ pub(super) async fn establish(
         }
         let connection = endpoint
             .connect_with(
-                tls::client_with_grant(&identity, &trust, false, invite.grant())?,
+                tls::client_with_grant_profile(&identity, &trust, false, invite.grant(), profile)?,
                 first.remote_address(),
                 &trust.name,
             )
@@ -338,6 +390,7 @@ pub(super) async fn establish(
     } else {
         first
     };
+    let media_control_profile = MediaControlProfile::negotiated(&connection, invite.grant())?;
     let (mut send, mut recv) = connection.open_bi().await.map_err(|_| Error::Closed)?;
     let request = Authorize {
         context_id: URL_SAFE_NO_PAD.encode(invite.context),
@@ -365,6 +418,7 @@ pub(super) async fn establish(
         peer: trust.public_key,
         session,
         grant: invite.grant(),
+        media_control_profile,
     })
 }
 

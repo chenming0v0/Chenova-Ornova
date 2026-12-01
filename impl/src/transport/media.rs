@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{media_stream::StreamParts, runtime, session::SessionOwner, CancelHandle};
+use super::{
+    media_stream::StreamParts, runtime, session::SessionOwner, CancelHandle, MediaControlProfile,
+};
 use crate::{Error, Result};
 use std::{
     sync::{
@@ -37,6 +39,7 @@ struct Shared {
     datagrams: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     dropped: Arc<AtomicU64>,
     owner: Arc<SessionOwner>,
+    media_control_profile: MediaControlProfile,
 }
 /// 克隆共享同一个已授权会话与持续驱动的运行期；最后一个句柄释放时关停。
 #[derive(Clone)]
@@ -52,14 +55,23 @@ pub struct MediaDatagrams {
     owner: Arc<SessionOwner>,
 }
 impl MediaSession {
-    pub(super) fn new(parts: Parts, owner: Arc<SessionOwner>) -> Self {
+    pub(super) fn new(
+        parts: Parts,
+        owner: Arc<SessionOwner>,
+        media_control_profile: MediaControlProfile,
+    ) -> Self {
         Self(Arc::new(Shared {
             commands: parts.commands,
             accept: Mutex::new(Some(parts.accept)),
             datagrams: Mutex::new(Some(parts.datagrams)),
             dropped: parts.dropped,
             owner,
+            media_control_profile,
         }))
+    }
+    /// 保留原正式 TLS 的协商结果，克隆或转移媒体句柄不会重新协商。
+    pub fn media_control_profile(&self) -> MediaControlProfile {
+        self.0.media_control_profile
     }
     pub fn cancel_handle(&self) -> CancelHandle {
         self.0.owner.cancel.clone()

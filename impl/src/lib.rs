@@ -14,7 +14,8 @@ pub use identity::Identity;
 pub use invite::Invitation;
 pub use transport::{
     CancelHandle, DeviceTransportIdentity, DirectListener, DirectSession, Grant, MediaAcceptor,
-    MediaDatagrams, MediaRecvStream, MediaSendStream, MediaSession, MediaStream, PeerTrust,
+    MediaControlProfile, MediaDatagrams, MediaRecvStream, MediaSendStream, MediaSession, MediaStream,
+    PeerTrust,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

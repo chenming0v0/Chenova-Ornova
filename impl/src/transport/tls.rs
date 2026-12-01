@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::peer::{server_name, DeviceTransportIdentity, PeerTrust, PROFILE};
+use super::{
+    media_profile::STREAM_V2_ALPN,
+    peer::{server_name, DeviceTransportIdentity, PeerTrust, PROFILE},
+    Grant, MediaControlProfile,
+};
 use crate::{identity::hex, Error, Identity, Result, PROTOCOL};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -119,11 +123,27 @@ pub(crate) fn client(
 ) -> Result<quinn::ClientConfig> {
     client_with_grant(identity, peer, enrollment, super::Grant::DiagnosticEcho)
 }
+#[cfg(test)]
 pub(crate) fn client_with_grant(
     identity: &Identity,
     peer: &PeerTrust,
     enrollment: bool,
-    grant: super::Grant,
+    grant: Grant,
+) -> Result<quinn::ClientConfig> {
+    client_with_grant_profile(
+        identity,
+        peer,
+        enrollment,
+        grant,
+        MediaControlProfile::Legacy,
+    )
+}
+pub(crate) fn client_with_grant_profile(
+    identity: &Identity,
+    peer: &PeerTrust,
+    enrollment: bool,
+    grant: Grant,
+    profile: MediaControlProfile,
 ) -> Result<quinn::ClientConfig> {
     let material = identity.tls_identity()?;
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -139,11 +159,7 @@ pub(crate) fn client_with_grant(
             .with_client_auth_cert(material.chain(), material.key.clone_key())
             .map_err(|_| Error::Authentication)?
     };
-    crypto.alpn_protocols = vec![if enrollment {
-        ENROLL_ALPN.to_vec()
-    } else {
-        PROTOCOL.as_bytes().to_vec()
-    }];
+    crypto.alpn_protocols = protocols(enrollment, grant, profile);
     crypto.enable_early_data = false;
     crypto.resumption = rustls::client::Resumption::disabled();
     let mut config = quinn::ClientConfig::new(Arc::new(
@@ -158,10 +174,19 @@ pub(crate) fn client_with_grant(
 pub(crate) fn server(identity: &Identity, peer: Option<&PeerTrust>) -> Result<quinn::ServerConfig> {
     server_with_grant(identity, peer, super::Grant::DiagnosticEcho)
 }
+#[cfg(test)]
 pub(crate) fn server_with_grant(
     identity: &Identity,
     peer: Option<&PeerTrust>,
-    grant: super::Grant,
+    grant: Grant,
+) -> Result<quinn::ServerConfig> {
+    server_with_grant_profile(identity, peer, grant, MediaControlProfile::Legacy)
+}
+pub(crate) fn server_with_grant_profile(
+    identity: &Identity,
+    peer: Option<&PeerTrust>,
+    grant: Grant,
+    profile: MediaControlProfile,
 ) -> Result<quinn::ServerConfig> {
     let material = identity.tls_identity()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -182,11 +207,7 @@ pub(crate) fn server_with_grant(
     let mut crypto = builder
         .with_single_cert(material.chain(), material.key.clone_key())
         .map_err(|_| Error::Authentication)?;
-    crypto.alpn_protocols = vec![if peer.is_none() {
-        ENROLL_ALPN.to_vec()
-    } else {
-        PROTOCOL.as_bytes().to_vec()
-    }];
+    crypto.alpn_protocols = protocols(peer.is_none(), grant, profile);
     crypto.max_early_data_size = 0;
     crypto.send_tls13_tickets = 0;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(
@@ -196,6 +217,15 @@ pub(crate) fn server_with_grant(
         peer.is_some() && grant == super::Grant::MediaSession,
     ));
     Ok(config)
+}
+fn protocols(enrollment: bool, grant: Grant, profile: MediaControlProfile) -> Vec<Vec<u8>> {
+    if enrollment {
+        vec![ENROLL_ALPN.to_vec()]
+    } else if grant == Grant::MediaSession && profile == MediaControlProfile::StreamV2 {
+        vec![STREAM_V2_ALPN.to_vec(), PROTOCOL.as_bytes().to_vec()]
+    } else {
+        vec![PROTOCOL.as_bytes().to_vec()]
+    }
 }
 pub(crate) fn check_client_name(connection: &quinn::Connection, peer: &PeerTrust) -> Result<()> {
     let identity = connection.peer_identity().ok_or(Error::Authentication)?;

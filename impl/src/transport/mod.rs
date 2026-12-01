@@ -7,6 +7,7 @@ mod grant;
 mod listener;
 mod media;
 mod media_driver;
+mod media_profile;
 mod media_stream;
 mod peer;
 pub mod relay;
@@ -21,6 +22,7 @@ pub use media::{
     MediaAcceptor, MediaDatagrams, MediaRecvStream, MediaSendStream, MediaSession, MediaStream,
     MEDIA_CHUNK_SIZE, MEDIA_DATAGRAM_CAP, MEDIA_MAX_STREAMS,
 };
+pub use media_profile::MediaControlProfile;
 pub use peer::{DeviceTransportIdentity, PeerTrust, PROFILE};
 pub use session::DirectSession;
 

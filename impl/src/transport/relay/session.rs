@@ -7,13 +7,34 @@ use crate::{
         runtime::{self, RuntimeOwner},
         tls,
     },
-    DirectSession, Error, Grant, Identity, Invitation, PeerTrust, Result,
+    DirectSession, Error, Grant, Identity, Invitation, MediaControlProfile, PeerTrust, Result,
 };
 use std::{net::SocketAddr, time::Duration};
 
 impl TurnAllocation {
     /// 复用现有正式mTLS与Authorize，不允许诊断或未登记身份走媒体中继。
     pub fn connect(
+        self,
+        identity: Identity,
+        invite: Invitation,
+        peer: SocketAddr,
+        session: [u8; 16],
+        expected: [u8; 32],
+        timeout: Duration,
+    ) -> Result<DirectSession> {
+        self.connect_with_profile(
+            identity,
+            invite,
+            peer,
+            session,
+            expected,
+            timeout,
+            MediaControlProfile::Legacy,
+        )
+    }
+    /// 在同一 TURN 分配上协商媒体控制协议，授权条件与旧入口一致。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_profile(
         mut self,
         identity: Identity,
         invite: Invitation,
@@ -21,6 +42,7 @@ impl TurnAllocation {
         session: [u8; 16],
         expected: [u8; 32],
         timeout: Duration,
+        profile: MediaControlProfile,
     ) -> Result<DirectSession> {
         validate(&invite)?;
         if invite.public_key() != expected {
@@ -45,7 +67,7 @@ impl TurnAllocation {
             move |endpoint| async move {
                 tokio::time::timeout(
                     budget,
-                    connect::establish(endpoint, identity, invite, vec![peer], session),
+                    connect::establish(endpoint, identity, invite, vec![peer], session, profile),
                 )
                 .await
                 .map_err(|_| Error::HandshakeTimeout)?
@@ -57,12 +79,30 @@ impl TurnAllocation {
         Ok(session)
     }
     pub fn accept(
+        self,
+        identity: Identity,
+        invite: Invitation,
+        peer: PeerTrust,
+        peer_address: SocketAddr,
+        timeout: Duration,
+    ) -> Result<DirectSession> {
+        self.accept_with_profile(
+            identity,
+            invite,
+            peer,
+            peer_address,
+            timeout,
+            MediaControlProfile::Legacy,
+        )
+    }
+    pub fn accept_with_profile(
         mut self,
         identity: Identity,
         invite: Invitation,
         peer: PeerTrust,
         peer_address: SocketAddr,
         timeout: Duration,
+        profile: MediaControlProfile,
     ) -> Result<DirectSession> {
         validate(&invite)?;
         if invite.public_key() != identity.public_key()
@@ -77,7 +117,8 @@ impl TurnAllocation {
         }
         let cancel = self.cancel_handle();
         self.prepare_peer(peer_address, timeout)?;
-        let config = tls::server_with_grant(&identity, Some(&peer), Grant::MediaSession)?;
+        let config =
+            tls::server_with_grant_profile(&identity, Some(&peer), Grant::MediaSession, profile)?;
         let admission = Admission {
             invite,
             expected: Some(peer.public_key),
@@ -91,9 +132,12 @@ impl TurnAllocation {
             Some(config),
             cancel.clone(),
             move |endpoint| async move {
-                tokio::time::timeout(budget, listener::listen(endpoint, identity, admission))
-                    .await
-                    .map_err(|_| Error::HandshakeTimeout)?
+                tokio::time::timeout(
+                    budget,
+                    listener::listen(endpoint, identity, admission, profile),
+                )
+                .await
+                .map_err(|_| Error::HandshakeTimeout)?
             },
         )?;
         let parts = runtime::receive_ready(&mut ready, budget + Duration::from_secs(1), &cancel)??;

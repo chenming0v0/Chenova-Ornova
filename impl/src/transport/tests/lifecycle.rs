@@ -35,6 +35,10 @@ fn incomplete_stream_frame_survives_recv_timeout_and_cancel_wakes_recv() {
                 .map_err(|_| Error::Authentication)?;
             let (send, recv) = connection.accept_bi().await.map_err(|_| Error::Closed)?;
             Ok(Established {
+                media_control_profile: crate::MediaControlProfile::negotiated(
+                    &connection,
+                    crate::Grant::DiagnosticEcho,
+                )?,
                 connection,
                 send,
                 recv,
@@ -363,6 +367,10 @@ fn blocked_partial_write_closes_connection_instead_of_appending_another_frame() 
                 .map_err(|_| Error::Authentication)?;
             let (send, recv) = connection.open_bi().await.map_err(|_| Error::Closed)?;
             Ok(Established {
+                media_control_profile: crate::MediaControlProfile::negotiated(
+                    &connection,
+                    crate::Grant::DiagnosticEcho,
+                )?,
                 connection,
                 send,
                 recv,

@@ -4,7 +4,7 @@ use super::{
     framing,
     runtime::{self, RuntimeOwner},
     session::{Established, SessionParts},
-    tls, CancelHandle, DirectSession, Grant, PeerTrust,
+    tls, CancelHandle, DirectSession, Grant, MediaControlProfile, PeerTrust,
 };
 use crate::{invite::unix_time, stun, Error, Identity, Invitation, Result};
 use std::{
@@ -26,6 +26,7 @@ pub struct DirectListener {
     ready: Option<mpsc::Receiver<Result<SessionParts>>>,
     transferred: bool,
     candidates: Vec<SocketAddr>,
+    profile: MediaControlProfile,
 }
 impl DirectListener {
     pub fn bind(
@@ -56,6 +57,24 @@ impl DirectListener {
         expected_peer: Option<[u8; 32]>,
         grant: Grant,
     ) -> Result<Self> {
+        Self::bind_with_grant_profile(
+            identity,
+            bind_addr,
+            advertise_ip,
+            expected_peer,
+            grant,
+            MediaControlProfile::Legacy,
+        )
+    }
+    /// 登记协议保持不变，profile 仅用于登记后的正式媒体 TLS。
+    pub fn bind_with_grant_profile(
+        identity: Identity,
+        bind_addr: SocketAddr,
+        advertise_ip: Option<IpAddr>,
+        expected_peer: Option<[u8; 32]>,
+        grant: Grant,
+        profile: MediaControlProfile,
+    ) -> Result<Self> {
         let socket = UdpSocket::bind(bind_addr)?;
         let local = socket.local_addr()?;
         let ip = match advertise_ip {
@@ -72,7 +91,7 @@ impl DirectListener {
             600,
             grant,
         )?;
-        Self::from_socket(identity, socket, invite, expected_peer)
+        Self::create(identity, socket, invite, expected_peer, None, profile)
     }
     pub fn bind_trusted(
         identity: Identity,
@@ -115,7 +134,14 @@ impl DirectListener {
         if invite.auth_mode() != "enroll_then_mtls" {
             return Err(Error::InvalidState);
         }
-        Self::create(identity, socket, invite, expected_peer, None)
+        Self::create(
+            identity,
+            socket,
+            invite,
+            expected_peer,
+            None,
+            MediaControlProfile::Legacy,
+        )
     }
     pub fn from_socket_trusted(
         identity: Identity,
@@ -123,10 +149,33 @@ impl DirectListener {
         invite: Invitation,
         peer: PeerTrust,
     ) -> Result<Self> {
+        Self::from_socket_trusted_profile(
+            identity,
+            socket,
+            invite,
+            peer,
+            MediaControlProfile::Legacy,
+        )
+    }
+    /// 复用协调或携票探测的 socket，支持显式媒体 ALPN 协商。
+    pub fn from_socket_trusted_profile(
+        identity: Identity,
+        socket: UdpSocket,
+        invite: Invitation,
+        peer: PeerTrust,
+        profile: MediaControlProfile,
+    ) -> Result<Self> {
         if invite.auth_mode() != "mtls" {
             return Err(Error::InvalidState);
         }
-        Self::create(identity, socket, invite, Some(peer.public_key), Some(peer))
+        Self::create(
+            identity,
+            socket,
+            invite,
+            Some(peer.public_key),
+            Some(peer),
+            profile,
+        )
     }
     fn create(
         identity: Identity,
@@ -134,6 +183,7 @@ impl DirectListener {
         invite: Invitation,
         expected: Option<[u8; 32]>,
         trusted: Option<PeerTrust>,
+        profile: MediaControlProfile,
     ) -> Result<Self> {
         invite.validate()?;
         if invite.candidates().iter().any(|c| c.kind == "relay") {
@@ -158,6 +208,7 @@ impl DirectListener {
             ready: None,
             transferred: false,
             candidates: Vec::new(),
+            profile,
         })
     }
     pub fn set_punch_candidates(&mut self, candidates: Vec<SocketAddr>) -> Result<()> {
@@ -225,8 +276,13 @@ impl DirectListener {
         }
         if self.owner.is_none() {
             self.invite.validate()?;
-            let config =
-                tls::server_with_grant(&self.identity, self.trusted.as_ref(), self.invite.grant())?;
+            let profile = self.profile;
+            let config = tls::server_with_grant_profile(
+                &self.identity,
+                self.trusted.as_ref(),
+                self.invite.grant(),
+                profile,
+            )?;
             let identity = self.identity.clone();
             let admission = Admission {
                 invite: self.invite.clone(),
@@ -246,7 +302,7 @@ impl DirectListener {
                 Some(config),
                 self.cancel.clone(),
                 move |endpoint| async move {
-                    let operation = listen(endpoint, identity, admission);
+                    let operation = listen(endpoint, identity, admission, profile);
                     tokio::pin!(operation);
                     tokio::select! {
                         result = &mut operation => result,
@@ -280,6 +336,7 @@ pub(super) async fn listen(
     endpoint: quinn::Endpoint,
     identity: Identity,
     admission: Admission,
+    profile: MediaControlProfile,
 ) -> Result<Established> {
     let remaining = Duration::from_secs(admission.invite.expires_at().saturating_sub(unix_time()?));
     let admission = Arc::new(Mutex::new(admission));
@@ -308,7 +365,7 @@ pub(super) async fn listen(
                 let endpoint = endpoint.clone();
                 tasks.spawn(async move {
                     let mut ownership = Ownership::Probe;
-                    let result = tokio::time::timeout(Duration::from_secs(20), incoming_session(incoming, endpoint, identity, state, peer, &mut ownership)).await.unwrap_or(Err(Error::HandshakeTimeout));
+                    let result = tokio::time::timeout(Duration::from_secs(20), incoming_session(incoming, endpoint, identity, state, peer, &mut ownership, profile)).await.unwrap_or(Err(Error::HandshakeTimeout));
                     (is_formal, ownership, result)
                 });
             }
@@ -349,10 +406,16 @@ async fn incoming_session(
     state: Arc<Mutex<Admission>>,
     peer: Option<PeerTrust>,
     ownership: &mut Ownership,
+    profile: MediaControlProfile,
 ) -> Result<Established> {
     // 每条 incoming 固定自己的验证配置，登记连接不会因全局切换而升级。
     let grant = state.lock().map_err(|_| Error::Unavailable)?.invite.grant();
-    let config = Arc::new(tls::server_with_grant(&identity, peer.as_ref(), grant)?);
+    let config = Arc::new(tls::server_with_grant_profile(
+        &identity,
+        peer.as_ref(),
+        grant,
+        profile,
+    )?);
     let connection = incoming
         .accept_with(config)
         .map_err(|_| Error::Authentication)?
@@ -361,6 +424,7 @@ async fn incoming_session(
     let result: Result<Established> = async {
         if let Some(peer) = peer {
             tls::check_client_name(&connection, &peer)?;
+            let media_control_profile = MediaControlProfile::negotiated(&connection, grant)?;
             let (mut send, mut recv) = connection.accept_bi().await.map_err(|_| Error::Closed)?;
             let request: Authorize = framing::read_json(&mut recv).await?;
             let session = state
@@ -381,6 +445,7 @@ async fn incoming_session(
                 peer: peer.public_key,
                 session,
                 grant,
+                media_control_profile,
             })
         } else {
             let (mut send, mut recv) = connection.accept_bi().await.map_err(|_| Error::Closed)?;
@@ -391,10 +456,11 @@ async fn incoming_session(
                     .map_err(|_| Error::Unavailable)?
                     .reserve(request, connection.stable_id())?;
                 *ownership = Ownership::Reserved;
-                endpoint.set_server_config(Some(tls::server_with_grant(
+                endpoint.set_server_config(Some(tls::server_with_grant_profile(
                     &identity,
                     Some(&peer),
                     grant,
+                    profile,
                 )?));
                 framing::write_json(&mut send, &reply).await?;
             }

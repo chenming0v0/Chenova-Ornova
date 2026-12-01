@@ -3,7 +3,7 @@ mod loss;
 mod support;
 use ornova::{
     transport::relay::TurnAllocation, CancelHandle, DirectListener, DirectSession, Error, Grant,
-    Identity,
+    Identity, MediaControlProfile,
 };
 use std::{
     thread,
@@ -23,7 +23,10 @@ fn identity_tag(identity: &Identity) -> String {
 
 #[test]
 fn turn_two_mtls_identities_bidirectional_stream_and_1400_media() {
+    profile_matrix();
     let (mut h, mut c, addresses) = pair(60);
+    assert_eq!(h.media_control_profile(), MediaControlProfile::Legacy);
+    assert_eq!(c.media_control_profile(), MediaControlProfile::Legacy);
     let host = h.media().unwrap();
     let client = c.media().unwrap();
     capacity(&host);
@@ -57,6 +60,40 @@ fn turn_two_mtls_identities_bidirectional_stream_and_1400_media() {
     c.close().unwrap();
     for address in addresses {
         released(address);
+    }
+}
+
+fn profile_matrix() {
+    use MediaControlProfile::{Legacy, StreamV2};
+    // 接入现有 hosted TURN 场景，普通测试仍按既有规则跳过服务依赖。
+    for (host_profile, client_profile, expected) in [
+        (Some(Legacy), Some(Legacy), Legacy),
+        (Some(Legacy), Some(StreamV2), Legacy),
+        (Some(StreamV2), Some(Legacy), Legacy),
+        (Some(StreamV2), Some(StreamV2), StreamV2),
+        (None, Some(StreamV2), Legacy),
+        (Some(StreamV2), None, Legacy),
+    ] {
+        let (h, c, addresses) = pair_with_profiles(60, host_profile, client_profile);
+        assert_eq!(h.media_control_profile(), expected);
+        assert_eq!(c.media_control_profile(), expected);
+        assert_eq!(h.session_id(), c.session_id());
+        let host = h.into_media().unwrap();
+        let client = c.into_media().unwrap();
+        assert_eq!(host.media_control_profile(), expected);
+        assert_eq!(client.clone().media_control_profile(), expected);
+        let mut accept = client.take_acceptor().unwrap();
+        let mut outgoing = host.open_bi(WAIT).unwrap();
+        outgoing.write(b"profile offer").unwrap();
+        let mut incoming = accept.accept_bi(WAIT).unwrap();
+        assert_eq!(read(&mut incoming, 13), b"profile offer");
+        incoming.write(b"profile reply").unwrap();
+        assert_eq!(read(&mut outgoing, 13), b"profile reply");
+        host.close().unwrap();
+        client.close().unwrap();
+        for address in addresses {
+            released(address);
+        }
     }
 }
 
