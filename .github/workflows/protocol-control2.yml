@@ -1,0 +1,820 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Ornova control2
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ornova-control2-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  branch-policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate PR source
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            test "$HEAD_REF" = dev
+            test "$HEAD_REPOSITORY" = "$REPOSITORY"
+          fi
+
+  lock:
+    needs: branch-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install fixed Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Resolve or verify lockfile
+        shell: bash
+        run: |
+          cargo update --workspace
+          cargo update -p quinn-proto --precise 0.11.19
+          cargo update -p quinn-udp --precise 0.5.16
+          cargo update -p rustls-webpki --precise 0.103.17
+          cargo update -p ring --precise 0.17.14
+      - name: Record exact dependency graph
+        run: |
+          python scripts/check_transport.py --lock
+          cargo metadata --locked --format-version 1 > metadata.json
+          cargo tree --locked -e features > dependency-features.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: |
+            Cargo.lock
+            metadata.json
+            dependency-features.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  source:
+    needs: lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: .
+      - name: Vendor fixed dependency source
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo vendor --locked vendor > vendor-config.toml
+      - name: Package canonical corresponding source
+        run: python scripts/package_source.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ornova-control2-source
+          path: source-dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+
+  linux:
+    needs: [branch-policy, lock, source]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            native: true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: .
+      - name: Install fixed Rust and target
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+      - name: Configure Android NDK
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$ndk_bin/aarch64-linux-android24-clang"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+      - name: Check formatting and Python syntax
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          python scripts/check_transport.py
+      - name: Tests
+        if: matrix.native
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --all-targets --target ${{ matrix.target }} -- \
+            --skip turn_two_mtls_identities_bidirectional_stream_and_1400_media \
+            --skip turn_relay_socket_boundary_1452_1453_bidirectional \
+            --skip turn_rejects_insufficient_peer_mtu_and_fragmenting_relay \
+            --skip turn_credentials_and_business_deadlines_fail_closed \
+            --skip turn_cancellation_and_drop_release_allocation \
+            --skip turn_wrong_peer_cannot_enter_quic_even_with_same_identity \
+            --skip turn_allocation_permission_channel_refresh_keeps_media_lease_independent \
+            --skip turn_server_loss_closes_quic_and_bridge 2>&1 | tee transport-tests.log
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Build libraries and diagnostic CLI
+        shell: bash
+        run: cargo build --locked --release --workspace --lib --bins --target ${{ matrix.target }}
+      - name: Two independent CLI processes
+        if: matrix.native
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/release/ornova"
+          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          python scripts/pair_smoke.py --binary "$binary" | tee cli-smoke.log
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.native
+        with:
+          name: ornova-validation-${{ matrix.target }}
+          path: |
+            transport-tests.log
+            cli-smoke.log
+            Cargo.lock
+            metadata.json
+            dependency-features.txt
+          if-no-files-found: error
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-source
+          path: build/source-input
+      - name: Package platform distribution
+        shell: bash
+        run: python scripts/package_dist.py --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-${{ matrix.target }}
+          path: dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-release-${{ matrix.target }}
+          path: release-upload/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+
+  turn-relay:
+    needs: [branch-policy, lock, source, linux, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - name: Initialize failure evidence
+        shell: bash
+        env:
+          RELAY_OUT: ${{ runner.temp }}/ornova-turn-relay-121
+          COTURN_SOURCE_DIR: ${{ runner.temp }}/coturn-source-121
+          COTURN_PREFIX: ${{ runner.temp }}/coturn-install-121
+          COTURN_BUILD_LOG: ${{ runner.temp }}/ornova-turn-relay-121/coturn-build.log
+        run: |
+          set -euo pipefail
+          printf 'RELAY_OUT=%s\nCOTURN_SOURCE_DIR=%s\nCOTURN_PREFIX=%s\nCOTURN_BUILD_LOG=%s\n' "$RELAY_OUT" "$COTURN_SOURCE_DIR" "$COTURN_PREFIX" "$COTURN_BUILD_LOG" >> "$GITHUB_ENV"
+          mkdir -p "$RELAY_OUT"
+          cat > "$RELAY_OUT/results.json" <<JSON
+          {"result":"not-run","reason":"relay runner has not started","scenarios":[],"run_id":"$GITHUB_RUN_ID","run_attempt":$GITHUB_RUN_ATTEMPT,"sha":"$GITHUB_SHA"}
+          JSON
+          cat > "$RELAY_OUT/config-summary.json" <<'JSON'
+          {"listen_address":"127.0.0.1:34787","relay_port_range":[50000,50127],"realm":"ornova-test","username":"relay87","credential_material":"ephemeral and omitted","default_allocation_lifetime_seconds":600,"refresh_case_lifetimes_seconds":{"allocation":60,"permission":125,"channel":330}}
+          JSON
+          printf 'coturn source build has not started\n' > "$COTURN_BUILD_LOG"
+          printf 'coturn version has not been recorded\n' > "$RELAY_OUT/coturn-version.txt"
+          printf 'relay runner has not started\n' > "$RELAY_OUT/relay-runner.log"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: .
+      - name: Install fixed Rust
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Fetch locked Rust sources before network isolation
+        shell: bash
+        run: cargo fetch --locked
+      - name: Install coturn build dependencies
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo apt-get update 2>&1 | tee -a "$COTURN_BUILD_LOG"
+          sudo apt-get install --no-install-recommends -y build-essential libssl-dev libevent-dev pkg-config 2>&1 | tee -a "$COTURN_BUILD_LOG"
+      - name: Download and verify pinned coturn source
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, shutil, urllib.request
+          from pathlib import Path
+          entries = json.loads(Path("impl/tests/relay/upstream-sources.json").read_text(encoding="utf-8"))
+          pin = next(item for item in entries if item.get("name") == "coturn")
+          expected = {"version": "4.6.3", "commit": "b6e53ca4c9fcdae1f4d1f6273db0dafe59cbfc85", "url": "https://codeload.github.com/coturn/coturn/tar.gz/b6e53ca4c9fcdae1f4d1f6273db0dafe59cbfc85", "sha256": "b527fe65d8da7c862bd1148184dc53e45d65a675ca7625b633d9d522334e3397"}
+          if any(pin.get(key) != value for key, value in expected.items()) or not re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]):
+              raise SystemExit("coturn pin differs from the approved 4.6.3 source")
+          archive = Path(os.environ["RELAY_OUT"]) / "coturn-source.tar.gz"
+          with urllib.request.urlopen(pin["url"], timeout=120) as response, archive.open("wb") as target:
+              shutil.copyfileobj(response, target)
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if digest != pin["sha256"]:
+              raise SystemExit("coturn source archive SHA-256 mismatch")
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
+              stream.write(f"COTURN_ARCHIVE={archive}\n")
+              stream.write(f"ORNOVA_COTURN_SOURCE_VERSION={pin['version']}\nORNOVA_COTURN_SOURCE_COMMIT={pin['commit']}\n")
+              stream.write(f"ORNOVA_COTURN_SOURCE_URL={pin['url']}\nORNOVA_COTURN_SOURCE_ARCHIVE_SHA256={digest}\n")
+          print(f"verified coturn {pin['version']} {pin['commit']} sha256:{digest}")
+          PY
+      - name: Build fixed coturn
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$COTURN_SOURCE_DIR"
+          tar -xzf "$COTURN_ARCHIVE" -C "$COTURN_SOURCE_DIR" --strip-components=1
+          cd "$COTURN_SOURCE_DIR"
+          ./configure --prefix="$COTURN_PREFIX" 2>&1 | tee -a "$COTURN_BUILD_LOG"
+          make -j"$(nproc)" 2>&1 | tee -a "$COTURN_BUILD_LOG"
+          make install 2>&1 | tee -a "$COTURN_BUILD_LOG"
+          test -x "$COTURN_PREFIX/bin/turnserver"
+          timeout --signal=TERM --kill-after=5s 20s \
+            "$COTURN_PREFIX/bin/turnserver" --version 2>&1 \
+            | tee "$RELAY_OUT/coturn-version.txt"
+          printf '%s\n' "$ORNOVA_COTURN_SOURCE_VERSION" | cmp - "$RELAY_OUT/coturn-version.txt"
+          echo "COTURN_BIN=$COTURN_PREFIX/bin/turnserver" >> "$GITHUB_ENV"
+      - name: Run real TURN suite in isolated hosted network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ORNOVA_TEST_ISOLATED_NET=1
+          export ORNOVA_HOST_NETNS="$(readlink /proc/self/ns/net)"
+          export RELAY_UID="$(id -u)"
+          export RELAY_GID="$(id -g)"
+          export RELAY_HOME="$HOME"
+          export RELAY_PATH="$PATH"
+          export RELAY_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,RELAY_OUT,COTURN_BIN,ORNOVA_TEST_ISOLATED_NET,ORNOVA_HOST_NETNS,ORNOVA_COTURN_SOURCE_VERSION,ORNOVA_COTURN_SOURCE_COMMIT,ORNOVA_COTURN_SOURCE_URL,ORNOVA_COTURN_SOURCE_ARCHIVE_SHA256,RELAY_UID,RELAY_GID,RELAY_HOME,RELAY_PATH,RELAY_CARGO_HOME \
+            unshare --net -- bash -euo pipefail -c '
+              test "$(readlink /proc/self/ns/net)" != "$ORNOVA_HOST_NETNS"
+              ip link set lo up
+              export HOME="$RELAY_HOME"
+              export PATH="$RELAY_PATH"
+              export CARGO_HOME="$RELAY_CARGO_HOME"
+              export CARGO_NET_OFFLINE=true
+              exec setpriv --reuid="$RELAY_UID" --regid="$RELAY_GID" --clear-groups -- \
+                python -B impl/tests/relay/run_cloud.py --coturn "$COTURN_BIN" --output "$RELAY_OUT"
+            ' 2>&1 | tee "$RELAY_OUT/relay-runner.log"
+      - name: Create run-bound evidence manifest
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          out = Path(os.environ["RELAY_OUT"])
+          root = Path.cwd()
+          cases = [
+              "turn_two_mtls_identities_bidirectional_stream_and_1400_media",
+              "turn_relay_socket_boundary_1452_1453_bidirectional",
+              "turn_rejects_insufficient_peer_mtu_and_fragmenting_relay",
+              "turn_credentials_and_business_deadlines_fail_closed",
+              "turn_cancellation_and_drop_release_allocation",
+              "turn_wrong_peer_cannot_enter_quic_even_with_same_identity",
+              "turn_allocation_permission_channel_refresh_keeps_media_lease_independent",
+              "turn_server_loss_closes_quic_and_bridge",
+              "direct_media_regression_still_uses_native_udp",
+          ]
+          def sha(path):
+              path = Path(path)
+              return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+          def version(*args):
+              try:
+                  result = subprocess.run(args, check=False, capture_output=True, text=True, timeout=20)
+                  return (result.stdout + result.stderr).strip()
+              except (OSError, subprocess.TimeoutExpired):
+                  return "unavailable"
+          result_path = out / "results.json"
+          results = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else {}
+          scenario_results = {
+              item.get("name"): item
+              for item in results.get("scenarios", [])
+              if isinstance(item, dict)
+          }
+          pins = json.loads((root / "impl/tests/relay/upstream-sources.json").read_text(encoding="utf-8"))
+          coturn = next(item for item in pins if item.get("name") == "coturn")
+          source = {
+              "version": coturn["version"],
+              "commit": coturn["commit"],
+              "url": coturn["url"],
+              "archive_sha256": coturn["sha256"],
+          }
+          evidence = {
+              "schema_version": 1,
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "sha": os.environ["GITHUB_SHA"],
+              "target_triple": "x86_64-unknown-linux-gnu",
+              "runner_environment": os.environ.get("RUNNER_ENVIRONMENT", "unavailable"),
+              "coturn_source": source,
+              "coturn_source_lock_sha256": sha(root / "impl/tests/relay/upstream-sources.json"),
+              "coturn_binary_sha256": results.get("coturn_sha256"),
+              "turn_test_sha256": sha(root / "impl/tests/relay/turn.rs"),
+              "relay_socket_source_sha256": sha(root / "impl/src/transport/relay/queue.rs"),
+              "cargo_lock_sha256": sha(root / "Cargo.lock"),
+              "runner_sha256": sha(root / "impl/tests/relay/run_cloud.py"),
+              "results_sha256": sha(result_path),
+              "config_summary_sha256": sha(out / "config-summary.json"),
+              "scenario_log_sha256": {name: sha(out / (name + ".log")) for name in cases},
+              "coturn_log_sha256": {name: sha(out / (name + ".coturn.log")) for name in cases},
+              "scenario_log_redaction": {
+                  name: scenario_results.get(name, {}).get("scenario_log_redaction")
+                  for name in cases
+              },
+              "coturn_log_redaction": {
+                  name: scenario_results.get(name, {}).get("coturn_log_redaction")
+                  for name in cases
+              },
+              "toolchain": {
+                  "rustc": version("rustc", "--version"),
+                  "cargo": version("cargo", "--version"),
+                  "python": version("python", "--version"),
+                  "coturn": (out / "coturn-version.txt").read_text(encoding="utf-8").strip(),
+              },
+          }
+          (out / "hosted-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ornova-turn-relay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ornova-turn-relay-121/
+          if-no-files-found: error
+          retention-days: 30
+
+  gate:
+    if: always()
+    needs: [branch-policy, lock, source, linux, build, turn-relay]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: always()
+        with:
+          name: ornova-control2-cargo-lock
+          path: lock-input
+      - uses: actions/download-artifact@v4
+        if: always()
+        with:
+          name: ornova-turn-relay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: relay-evidence
+      - name: Require every hosted gate and verify relay evidence
+        if: always()
+        shell: bash
+        env:
+          BRANCH_POLICY_RESULT: ${{ needs.branch-policy.result }}
+          LOCK_RESULT: ${{ needs.lock.result }}
+          SOURCE_RESULT: ${{ needs.source.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RELAY_RESULT: ${{ needs.turn-relay.result }}
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          errors = []
+          statuses = {"branch-policy": os.environ["BRANCH_POLICY_RESULT"], "lock": os.environ["LOCK_RESULT"], "source": os.environ["SOURCE_RESULT"], "linux": os.environ["LINUX_RESULT"], "build": os.environ["BUILD_RESULT"], "turn-relay": os.environ["RELAY_RESULT"]}
+          errors.extend(f"required job {name} finished as {result}" for name, result in statuses.items() if result != "success")
+          def sha(path):
+              return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+          relay = Path("relay-evidence")
+          try:
+              results = json.loads((relay / "results.json").read_text(encoding="utf-8"))
+              evidence = json.loads((relay / "hosted-evidence.json").read_text(encoding="utf-8"))
+              pins = json.loads(Path("impl/tests/relay/upstream-sources.json").read_text(encoding="utf-8"))
+              pin = next(item for item in pins if item.get("name") == "coturn")
+              source = {
+                  "version": pin["version"],
+                  "commit": pin["commit"],
+                  "url": pin["url"],
+                  "archive_sha256": pin["sha256"],
+              }
+              cases = [
+                  "turn_two_mtls_identities_bidirectional_stream_and_1400_media",
+                  "turn_relay_socket_boundary_1452_1453_bidirectional",
+                  "turn_rejects_insufficient_peer_mtu_and_fragmenting_relay",
+                  "turn_credentials_and_business_deadlines_fail_closed",
+                  "turn_cancellation_and_drop_release_allocation",
+                  "turn_wrong_peer_cannot_enter_quic_even_with_same_identity",
+                  "turn_allocation_permission_channel_refresh_keeps_media_lease_independent",
+                  "turn_server_loss_closes_quic_and_bridge",
+                  "direct_media_regression_still_uses_native_udp",
+              ]
+              identity = {
+                  "run_id": os.environ["GITHUB_RUN_ID"],
+                  "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "sha": os.environ["GITHUB_SHA"],
+              }
+              for key, value in identity.items():
+                  if evidence.get(key) != value or results.get(key) != value:
+                      errors.append(f"run evidence mismatch: {key}")
+              if (
+                  evidence.get("runner_environment") != "github-hosted"
+                  or evidence.get("target_triple") != "x86_64-unknown-linux-gnu"
+              ):
+                  errors.append("hosted runner or target triple mismatch")
+              if evidence.get("coturn_source") != source or results.get("coturn_source") != source:
+                  errors.append("coturn source pin mismatch")
+              source_hashes = [
+                  ("coturn_source_lock_sha256", "impl/tests/relay/upstream-sources.json"),
+                  ("turn_test_sha256", "impl/tests/relay/turn.rs"),
+                  ("relay_socket_source_sha256", "impl/src/transport/relay/queue.rs"),
+                  ("runner_sha256", "impl/tests/relay/run_cloud.py"),
+                  ("cargo_lock_sha256", "lock-input/Cargo.lock"),
+              ]
+              for key, path in source_hashes:
+                  if evidence.get(key) != sha(path):
+                      errors.append(f"evidence hash mismatch: {key}")
+              for key in (
+                  "turn_test_sha256", "relay_socket_source_sha256",
+                  "runner_sha256", "cargo_lock_sha256",
+              ):
+                  if results.get(key) != evidence.get(key):
+                      errors.append(f"runner result does not bind {key}")
+              if evidence.get("results_sha256") != sha(relay / "results.json"):
+                  errors.append("results.json SHA-256 mismatch")
+              binary_hash = results.get("coturn_sha256", "")
+              if (
+                  evidence.get("coturn_binary_sha256") != binary_hash
+                  or not re.fullmatch(r"[0-9a-f]{64}", binary_hash)
+              ):
+                  errors.append("coturn binary SHA-256 missing or mismatched")
+              if (
+                  results.get("result") != "passed"
+                  or results.get("isolated_network") is not True
+                  or results.get("network_namespace") == results.get("host_network_namespace")
+              ):
+                  errors.append("relay result failed or lacks isolated namespace evidence")
+              scenarios = results.get("scenarios", [])
+              if (
+                  [item.get("name") for item in scenarios] != cases
+                  or any(item.get("result") != "passed" for item in scenarios)
+              ):
+                  errors.append("the exact relay scenarios did not all pass")
+              boundary = next(
+                  (
+                      item.get("boundary_evidence")
+                      for item in scenarios
+                      if item.get("name") == "turn_relay_socket_boundary_1452_1453_bidirectional"
+                  ),
+                  None,
+              )
+              if not isinstance(boundary, dict) or (
+                  boundary.get("schema") != "ornova-relay-boundary-v2"
+                  or boundary.get("run_sha") != identity["sha"]
+                  or boundary.get("result") != "passed"
+                  or boundary.get("outer_udp_payload_limit_bytes") != 1452
+              ):
+                  errors.append("relay boundary evidence is missing or inconsistent")
+              if isinstance(boundary, dict):
+                  socket_probe = boundary.get("socket_probe")
+                  quic_session = boundary.get("quic_session")
+                  if (
+                      boundary.get("observation_source")
+                      != "AsyncUdpSocket::try_send(Transmit.contents) and poll_recv(RecvMeta.len)"
+                      or boundary.get("probe_semantics")
+                      != "opaque UDP payload bytes at the relay adapter boundary; not a Quinn-encrypted packet capture"
+                      or boundary.get("observed_outer_udp_payload_bytes_by_direction")
+                      != {"a_to_b": 1452, "b_to_a": 1452}
+                      or boundary.get("rejected_adapter_input_bytes_by_direction")
+                      != {"a_to_b": 1453, "b_to_a": 1453}
+                  ):
+                      errors.append("relay boundary is not backed by the required observed lengths")
+                  if not isinstance(socket_probe, dict) or (
+                      socket_probe.get("schema") != "ornova-relay-socket-boundary-v1"
+                      or socket_probe.get("run_sha") != identity["sha"]
+                      or socket_probe.get("result") != "passed"
+                      or socket_probe.get("observation_source") != boundary.get("observation_source")
+                      or socket_probe.get("probe_semantics") != boundary.get("probe_semantics")
+                      or socket_probe.get("outer_udp_payload_limit_bytes") != 1452
+                  ):
+                      errors.append("socket adapter evidence is missing or inconsistent")
+                  else:
+                      directions = socket_probe.get("directions", [])
+                      if not isinstance(directions, list) or any(
+                          not isinstance(item, dict) for item in directions
+                      ):
+                          errors.append("socket adapter directions are malformed")
+                          directions = []
+                      by_name = {item.get("name"): item for item in directions}
+                      if len(directions) != 2 or set(by_name) != {"a_to_b", "b_to_a"}:
+                          errors.append("socket adapter evidence lacks both unique directions")
+                      markers = {"a_to_b": 0xA1, "b_to_a": 0xB2}
+                      for name, direction in by_name.items():
+                          if name not in markers:
+                              continue
+                          for field in (
+                              "sender_relay_address", "relay_peer_address",
+                              "receiver_relay_address", "observed_peer_address",
+                          ):
+                              address = str(direction.get(field, ""))
+                              match = re.fullmatch(r"127\.0\.0\.1:(\d{1,5})", address)
+                              if match is None or not 50000 <= int(match.group(1)) <= 50127:
+                                  errors.append(f"socket boundary address is invalid: {name}.{field}")
+                          marker = markers[name]
+                          accepted_sha = hashlib.sha256(bytes([marker]) * 1452).hexdigest()
+                          rejected_sha = hashlib.sha256(bytes([marker + 1]) * 1453).hexdigest()
+                          if (
+                              direction.get("receiver_relay_address")
+                              != direction.get("relay_peer_address")
+                              or direction.get("sender_relay_address")
+                              == direction.get("relay_peer_address")
+                              or direction.get("observed_peer_address")
+                              != direction.get("sender_relay_address")
+                              or direction.get("transmit_contents_len_bytes") != 1452
+                              or direction.get("recv_meta_len_bytes") != 1452
+                              or direction.get("received_payload_sha256") != accepted_sha
+                              or direction.get("received_payload_matches") is not True
+                              or direction.get("rejected_transmit_contents_len_bytes") != 1453
+                              or direction.get("adapter_rejection_kind") != "InvalidInput"
+                              or direction.get("rejected_payload_sha256") != rejected_sha
+                              or direction.get("rejected_datagram_received") is not False
+                              or type(direction.get("no_datagram_wait_ms")) is not int
+                              or direction.get("no_datagram_wait_ms", 0) < 100
+                          ):
+                              errors.append(f"socket boundary direction failed its measured contract: {name}")
+                  if not isinstance(quic_session, dict) or (
+                      quic_session.get("schema") != "ornova-relay-quic-session-v1"
+                      or quic_session.get("run_sha") != identity["sha"]
+                      or quic_session.get("result") != "passed"
+                  ):
+                      errors.append("mTLS/QUIC relay evidence is missing or inconsistent")
+                  else:
+                      maximum = quic_session.get("max_application_datagram_bytes")
+                      quic_directions = quic_session.get("directions", [])
+                      if not isinstance(quic_directions, list) or any(
+                          not isinstance(item, dict) for item in quic_directions
+                      ):
+                          errors.append("mTLS/QUIC directions are malformed")
+                          quic_directions = []
+                      quic_by_name = {item.get("name"): item for item in quic_directions}
+                      if (
+                          type(maximum) is not int
+                          or maximum != 1414
+                          or quic_session.get("rejected_application_datagram_bytes") != 1415
+                          or len(quic_directions) != 2
+                          or set(quic_by_name) != {"client_to_host", "host_to_client"}
+                      ):
+                          errors.append("mTLS/QUIC application evidence lacks both valid directions")
+                      for name, direction in quic_by_name.items():
+                          sender = str(direction.get("sender_identity", ""))
+                          receiver = str(direction.get("receiver_identity", ""))
+                          if (
+                              sender == receiver
+                              or not re.fullmatch(r"[0-9a-f]{16}", sender)
+                              or not re.fullmatch(r"[0-9a-f]{16}", receiver)
+                              or direction.get("accepted_application_bytes") != maximum
+                              or direction.get("received_application_bytes") != maximum
+                              or direction.get("rejected_application_bytes") != maximum + 1
+                              or direction.get("rejection") != "DatagramTooLarge"
+                          ):
+                              errors.append(f"mTLS/QUIC application direction is inconsistent: {name}")
+              scenario_by_name = {
+                  item.get("name"): item for item in scenarios if isinstance(item, dict)
+              }
+              secret_fingerprints = set()
+              for name in cases:
+                  scenario = scenario_by_name.get(name, {})
+                  fingerprint_for_scenario = None
+                  for suffix, hash_field, metadata_field, schema in (
+                      (
+                          ".log", "scenario_log_sha256", "scenario_log_redaction",
+                          "ornova-scenario-log-redaction-v1",
+                      ),
+                      (
+                          ".coturn.log", "coturn_log_sha256", "coturn_log_redaction",
+                          "ornova-coturn-log-redaction-v1",
+                      ),
+                  ):
+                      path = relay / (name + suffix)
+                      actual_hash = sha(path) if path.is_file() else None
+                      if actual_hash is None or evidence.get(hash_field, {}).get(name) != actual_hash:
+                          errors.append(f"missing or mismatched relay log: {path.name}")
+                      metadata = scenario.get(metadata_field)
+                      if not isinstance(metadata, dict):
+                          errors.append(f"missing or mismatched log redaction evidence: {path.name}")
+                          continue
+                      fingerprint = metadata.get("secret_fingerprint_sha256", "")
+                      fingerprint_valid = (
+                          isinstance(fingerprint, str)
+                          and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None
+                      )
+                      if fingerprint_valid:
+                          secret_fingerprints.add(fingerprint)
+                      manifest_metadata = evidence.get(metadata_field, {}).get(name)
+                      if manifest_metadata != metadata:
+                          errors.append(f"missing or mismatched log redaction evidence: {path.name}")
+                          continue
+                      matches = metadata.get("matches_before_redaction")
+                      replacements = metadata.get("replacement_count")
+                      if (
+                          metadata.get("schema") != schema
+                          or metadata.get("status") != "verified"
+                          or metadata.get("redacted") is not True
+                          or metadata.get("secret_absent_after_readback") is not True
+                          or type(matches) is not int
+                          or matches < 0
+                          or type(replacements) is not int
+                          or replacements != matches
+                          or not fingerprint_valid
+                          or metadata.get("redacted_log_sha256") != actual_hash
+                      ):
+                          errors.append(f"log redaction was not verified: {path.name}")
+                      else:
+                          if fingerprint_for_scenario is not None and fingerprint_for_scenario != fingerprint:
+                              errors.append(f"log redaction secret fingerprints differ: {name}")
+                          fingerprint_for_scenario = fingerprint
+              if secret_fingerprints:
+                  for artifact_path in relay.rglob("*"):
+                      if not artifact_path.is_file():
+                          continue
+                      artifact_bytes = artifact_path.read_bytes()
+                      for candidate in re.finditer(rb"(?=([0-9a-f]{64}))", artifact_bytes):
+                          if hashlib.sha256(candidate.group(1)).hexdigest() in secret_fingerprints:
+                              errors.append(
+                                  "ephemeral TURN credential remains in artifact: "
+                                  + artifact_path.relative_to(relay).as_posix()
+                              )
+                              break
+              config_path = relay / "config-summary.json"
+              config = json.loads(config_path.read_text(encoding="utf-8"))
+              if (
+                  evidence.get("config_summary_sha256") != sha(config_path)
+                  or any(word in json.dumps(config).lower() for word in ("password", "secret", "token"))
+              ):
+                  errors.append("configuration summary is unverified or contains credential fields")
+              toolchain = evidence.get("toolchain", {})
+              if (
+                  "1.100.1" not in toolchain.get("rustc", "")
+                  or "3.12" not in toolchain.get("python", "")
+                  or pin["version"] not in toolchain.get("coturn", "")
+              ):
+                  errors.append("pinned toolchain versions are missing")
+              for name in ("coturn-build.log", "coturn-version.txt", "relay-runner.log"):
+                  if not (relay / name).is_file():
+                      errors.append(f"missing diagnostic artifact: {name}")
+          except (OSError, ValueError, KeyError, StopIteration, TypeError) as error:
+              errors.append(f"relay artifact verification could not complete: {error}")
+          if errors:
+              for error in errors: print(f"ERROR: {error}")
+              raise SystemExit(1)
+          print("All hosted jobs and run-bound TURN evidence passed.")
+          PY
+
+  build:
+    needs: [branch-policy, lock, source, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            native: true
+          - runner: ubuntu-24.04
+            target: aarch64-linux-android
+            native: false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-cargo-lock
+          path: .
+      - name: Install fixed Rust and target
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+      - name: Configure Android NDK
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$ndk_bin/aarch64-linux-android24-clang"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+      - name: Check formatting and Python syntax
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          python scripts/check_transport.py
+      - name: Tests
+        if: matrix.native
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --all-targets --target ${{ matrix.target }} -- \
+            --skip turn_two_mtls_identities_bidirectional_stream_and_1400_media \
+            --skip turn_relay_socket_boundary_1452_1453_bidirectional \
+            --skip turn_rejects_insufficient_peer_mtu_and_fragmenting_relay \
+            --skip turn_credentials_and_business_deadlines_fail_closed \
+            --skip turn_cancellation_and_drop_release_allocation \
+            --skip turn_wrong_peer_cannot_enter_quic_even_with_same_identity \
+            --skip turn_allocation_permission_channel_refresh_keeps_media_lease_independent \
+            --skip turn_server_loss_closes_quic_and_bridge 2>&1 | tee transport-tests.log
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Build libraries and diagnostic CLI
+        shell: bash
+        run: cargo build --locked --release --workspace --lib --bins --target ${{ matrix.target }}
+      - name: Two independent CLI processes
+        if: matrix.native
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/release/ornova"
+          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          python scripts/pair_smoke.py --binary "$binary" | tee cli-smoke.log
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.native
+        with:
+          name: ornova-validation-${{ matrix.target }}
+          path: |
+            transport-tests.log
+            cli-smoke.log
+            Cargo.lock
+            metadata.json
+            dependency-features.txt
+          if-no-files-found: error
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control2-source
+          path: build/source-input
+      - name: Package platform distribution
+        shell: bash
+        run: python scripts/package_dist.py --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-${{ matrix.target }}
+          path: dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-release-${{ matrix.target }}
+          path: release-upload/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
