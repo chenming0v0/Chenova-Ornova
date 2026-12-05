@@ -31,7 +31,7 @@ STUN `discover` 只能在首次 accept/Endpoint 激活前使用。协调器可�
 
 ## 媒体传输接口
 
-媒体必须由业务层明确批准`Grant::MediaSession`。默认诊断入口保持原权限；角色、generation、GameStream通道封套和loopback端口白名单由Oreach处理。
+业务层核实同账号身份或对方账号与设备验证码后授予 `Grant::MediaSession`。默认诊断入口保持原权限；角色、generation、GameStream通道封套和loopback端口白名单由Oreach处理。
 
 ```rust,no_run
 use ornova::{CancelHandle, DirectListener, DirectSession, Grant, Identity};
