@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-name: Ornova control2
+name: Ornova control
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ornova-control2-${{ github.workflow }}-${{ github.ref }}
+  group: ornova-control-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -62,7 +62,7 @@ jobs:
           cargo tree --locked -e features > dependency-features.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ornova-control2-cargo-lock
+          name: ornova-control-cargo-lock
           path: |
             Cargo.lock
             metadata.json
@@ -83,7 +83,7 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: ornova-control2-cargo-lock
+          name: ornova-control-cargo-lock
           path: .
       - name: Vendor fixed dependency source
         run: |
@@ -93,7 +93,7 @@ jobs:
         run: python scripts/package_source.py
       - uses: actions/upload-artifact@v4
         with:
-          name: ornova-control2-source
+          name: ornova-control-source
           path: source-dist/
           include-hidden-files: true
           if-no-files-found: error
@@ -118,7 +118,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: ornova-control2-cargo-lock
+          name: ornova-control-cargo-lock
           path: .
       - name: Install fixed Rust and target
         shell: bash
@@ -179,7 +179,7 @@ jobs:
           if-no-files-found: error
       - uses: actions/download-artifact@v4
         with:
-          name: ornova-control2-source
+          name: ornova-control-source
           path: build/source-input
       - name: Package platform distribution
         shell: bash
@@ -232,7 +232,7 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: ornova-control2-cargo-lock
+          name: ornova-control-cargo-lock
           path: .
       - name: Install fixed Rust
         shell: bash
@@ -405,7 +405,7 @@ jobs:
       - uses: actions/download-artifact@v4
         if: always()
         with:
-          name: ornova-control2-cargo-lock
+          name: ornova-control-cargo-lock
           path: lock-input
       - uses: actions/download-artifact@v4
         if: always()
@@ -738,7 +738,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: ornova-control2-cargo-lock
+          name: ornova-control-cargo-lock
           path: .
       - name: Install fixed Rust and target
         shell: bash
@@ -799,7 +799,7 @@ jobs:
           if-no-files-found: error
       - uses: actions/download-artifact@v4
         with:
-          name: ornova-control2-source
+          name: ornova-control-source
           path: build/source-input
       - name: Package platform distribution
         shell: bash
