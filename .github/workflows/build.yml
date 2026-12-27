@@ -3,8 +3,6 @@ name: 02 · 构建协议库与诊断工具
 on:
   push:
     tags: ['v*']
-    branches: [dev]
-    paths: ['.github/workflows/build.yml', 'scripts/package_*.py', 'scripts/archive_files.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -61,6 +59,9 @@ jobs:
       - name: 安装 Rust 和目标平台
         shell: bash
         run: rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ornova-${{ matrix.target }}
       - name: 准备 Android NDK
         if: matrix.target == 'aarch64-linux-android'
         shell: bash

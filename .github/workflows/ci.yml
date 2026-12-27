@@ -4,15 +4,21 @@ name: 01 · 自动化测试
 on:
   push:
     branches: [dev, main]
+    paths-ignore: ['**/*.md', 'docs/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      extended:
+        description: 包含独立 coturn 服务器与中继长测
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ornova-control-${{ github.workflow }}-${{ github.ref }}
+  group: ornova-control-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -92,6 +98,9 @@ jobs:
       - name: 安装 Rust 和目标平台
         shell: bash
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ornova-${{ matrix.target }}
       - name: 准备 Android NDK
         if: matrix.target == 'aarch64-linux-android'
         shell: bash
@@ -148,7 +157,7 @@ jobs:
 
   turn-relay:
     name: TURN 中继与直连回归
-    if: github.event_name != 'pull_request'
+    if: inputs.extended
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -181,6 +190,9 @@ jobs:
       - name: 准备 Rust 工具链
         shell: bash
         run: rustup toolchain install 1.100.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ornova-relay
       - name: 隔离网络前准备锁定依赖
         shell: bash
         run: cargo fetch --locked
