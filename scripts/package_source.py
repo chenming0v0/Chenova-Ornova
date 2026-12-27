@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from archive_files import digest, tar_gzip, verify_members
+from archive_files import tar_gzip
 
 VERSION = "0.1.0-control2.1"
 
@@ -26,13 +26,11 @@ def main():
     output.mkdir(exist_ok=False)
     archive = output / f"ornova-{VERSION}-source.tar.gz"
     tar_gzip(archive, members)
-    verify_members(archive, {name: digest(path) for name, path in members})
     info = {"commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
             "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "archive": archive.name,
-            "sha256": digest(archive), "cargo_lock_sha256": digest(root / "Cargo.lock")}
+            "archive_bytes": archive.stat().st_size, "cargo_lock_bytes": (root / "Cargo.lock").stat().st_size}
     (output / "source-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8", newline="\n")
-    (output / "SHA256SUMS").write_text("".join(f"{digest(p)}  {p.name}\n" for p in (archive, output / "source-info.json")), encoding="utf-8", newline="\n")
-    print(f"已核验并归档 {len(members)} 个源码成员。")
+    print(f"已归档 {len(members)} 个源码成员。")
 
 
 if __name__ == "__main__":

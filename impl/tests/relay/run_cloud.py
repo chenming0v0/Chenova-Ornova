@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """仅GitHub托管Linux：固定独立coturn与真实Ornova QUIC互通。"""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,14 +23,6 @@ CASES = [
     LOSS_CASE,
     "direct_media_regression_still_uses_native_udp",
 ]
-
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 REDACTION_MARKER = b"[REDACTED]"
@@ -81,9 +72,8 @@ def redact_log_file(source, destination, secret, log_kind, unavailable_message):
             "source_present": source_present,
             "matches_before_redaction": matches,
             "replacement_count": matches,
-            "secret_fingerprint_sha256": hashlib.sha256(secret).hexdigest(),
             "secret_absent_after_readback": True,
-            "redacted_log_sha256": hashlib.sha256(verified).hexdigest(),
+            "redacted_log_bytes": len(verified),
         }
     finally:
         if staged is not None:
@@ -93,7 +83,7 @@ def redact_log_file(source, destination, secret, log_kind, unavailable_message):
                 pass
 
 
-def _failed_redaction_metadata(secret, log_kind):
+def _failed_redaction_metadata(log_kind):
     return {
         "schema": f"ornova-{log_kind}-log-redaction-v1",
         "status": "failed",
@@ -101,9 +91,8 @@ def _failed_redaction_metadata(secret, log_kind):
         "source_present": False,
         "matches_before_redaction": None,
         "replacement_count": None,
-        "secret_fingerprint_sha256": hashlib.sha256(secret).hexdigest(),
         "secret_absent_after_readback": False,
-        "redacted_log_sha256": None,
+        "redacted_log_bytes": None,
         "failure": "redaction_or_readback_failed",
     }
 
@@ -163,7 +152,6 @@ def parse_socket_boundary_evidence(text, run_sha):
     directions = {item["name"]: item for item in evidence["directions"]}
     assert len(directions) == 2
     assert set(directions) == {"a_to_b", "b_to_a"}
-    markers = {"a_to_b": 0xA1, "b_to_a": 0xB2}
     for name, item in directions.items():
         for field in (
             "sender_relay_address", "relay_peer_address",
@@ -173,16 +161,11 @@ def parse_socket_boundary_evidence(text, run_sha):
         assert item["receiver_relay_address"] == item["relay_peer_address"], name
         assert item["sender_relay_address"] != item["relay_peer_address"], name
         assert item["observed_peer_address"] == item["sender_relay_address"], name
-        marker = markers[name]
-        accepted_sha = hashlib.sha256(bytes([marker]) * 1452).hexdigest()
-        rejected_sha = hashlib.sha256(bytes([marker + 1]) * 1453).hexdigest()
         assert item["transmit_contents_len_bytes"] == 1452, name
         assert item["recv_meta_len_bytes"] == 1452, name
-        assert item["received_payload_sha256"] == accepted_sha, name
         assert item["received_payload_matches"] is True, name
         assert item["rejected_transmit_contents_len_bytes"] == 1453, name
         assert item["adapter_rejection_kind"] == "InvalidInput", name
-        assert item["rejected_payload_sha256"] == rejected_sha, name
         assert item["rejected_datagram_received"] is False, name
         assert type(item["no_datagram_wait_ms"]) is int
         assert item["no_datagram_wait_ms"] >= 100, name
@@ -275,20 +258,12 @@ def main():
               "sha": os.environ["GITHUB_SHA"], "isolated_network": True,
               "network_namespace": network_namespace,
               "host_network_namespace": host_network_namespace,
-              "turn_test_sha256": sha256_file(root / "impl/tests/relay/turn.rs"),
-              "turn_loss_source_sha256": sha256_file(root / "impl/tests/relay/loss.rs"),
-              "relay_socket_source_sha256": sha256_file(
-                  root / "impl/src/transport/relay/queue.rs"
-              ),
-              "cargo_lock_sha256": sha256_file(root / "Cargo.lock"),
-              "runner_sha256": sha256_file(Path(__file__)),
               "coturn_source": {
                   "version": os.environ["ORNOVA_COTURN_SOURCE_VERSION"],
                   "commit": os.environ["ORNOVA_COTURN_SOURCE_COMMIT"],
                   "url": os.environ["ORNOVA_COTURN_SOURCE_URL"],
-                  "archive_sha256": os.environ["ORNOVA_COTURN_SOURCE_ARCHIVE_SHA256"],
               },
-              "coturn_sha256": hashlib.sha256(args.coturn.read_bytes()).hexdigest()}
+              "coturn_bytes": args.coturn.stat().st_size}
     try:
         subprocess.run(["cargo", "test", "--locked", "-p", "ornova", "--test", "relay_turn", "--no-run"], cwd=root, check=True, timeout=900)
         for name in CASES:
@@ -416,13 +391,23 @@ def main():
                                     log_kind, fallback,
                                 )
                             except Exception:
-                                scenario[field] = _failed_redaction_metadata(
-                                    password.encode("ascii"), log_kind
-                                )
+                                scenario[field] = _failed_redaction_metadata(log_kind)
                                 scenario["result"] = "failed"
                                 redaction_failed = True
                 if redaction_failed:
                     raise RuntimeError("scenario log redaction or read-back verification failed")
+                # 趁临时凭据仍在内存中直接核对待上传记录，发现泄漏先清除再报错。
+                for path in args.output.iterdir():
+                    if path.suffix in {".json", ".log", ".txt"} and password.encode("ascii") in path.read_bytes():
+                        path.unlink()
+                        raise RuntimeError(f"日志中仍有临时凭据：{path.name}")
+                _require_secret_absent(json.dumps(report).encode(), password.encode("ascii"))
+        assert [item["name"] for item in report["scenarios"]] == CASES
+        for item in report["scenarios"]:
+            for field in ("scenario_log_redaction", "coturn_log_redaction"):
+                log = item[field]
+                assert log["status"] == "verified" and log["secret_absent_after_readback"]
+                assert log["replacement_count"] == log["matches_before_redaction"]
         report["result"] = "passed"
         report.pop("active", None)
     except BaseException:

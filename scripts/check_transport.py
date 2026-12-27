@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DELETED = ["crypto", "handshake", "handshake_tests", "replay", "wire", "punch"]
 VERSIONS = {"quinn": "0.11.12", "quinn-proto": "0.11.19", "quinn-udp": "0.5.16",
             "rustls": "0.23.46", "rustls-webpki": "0.103.17", "ring": "0.17.14",
-            "rcgen": "0.14.10", "tokio": "1.54.1", "serde": "1.0.229", "serde_json": "1.0.154"}
+            "rcgen": "0.14.10", "tokio": "1.54.1", "serde": "1.0.230", "serde_json": "1.0.154"}
 
 
 def main():
