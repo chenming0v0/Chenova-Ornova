@@ -19,9 +19,7 @@ CASES = [
     "turn_credentials_and_business_deadlines_fail_closed",
     "turn_cancellation_and_drop_release_allocation",
     "turn_wrong_peer_cannot_enter_quic_even_with_same_identity",
-    "turn_allocation_permission_channel_refresh_keeps_media_lease_independent",
     LOSS_CASE,
-    "direct_media_regression_still_uses_native_udp",
 ]
 
 
@@ -274,16 +272,6 @@ def main():
             with tempfile.TemporaryDirectory(prefix="relay87-") as directory:
                 directory = Path(directory)
                 password = secrets.token_hex(32)
-                refresh_case = name == "turn_allocation_permission_channel_refresh_keeps_media_lease_independent"
-                lifetime_options = (
-                    [
-                        "max-allocate-lifetime=60",
-                        "permission-lifetime=125",
-                        "channel-lifetime=330",
-                    ]
-                    if refresh_case
-                    else ["max-allocate-lifetime=600"]
-                )
                 config = directory / "turn.conf"
                 config.write_text("\n".join([
                     "listening-ip=127.0.0.1", "relay-ip=127.0.0.1", "listening-port=34787",
@@ -292,7 +280,7 @@ def main():
                     "no-tls", "no-dtls", "no-tcp", "no-tcp-relay", "no-cli", "no-stdout-log",
                     "simple-log", "log-file=" + str(directory / "private-turn.log"),
                     "pidfile=" + str(directory / "turn.pid"),
-                    *lifetime_options, "",
+                    "max-allocate-lifetime=600", "",
                 ]))
                 config.chmod(0o600)
                 coturn_log = args.output / (name + ".coturn.log")

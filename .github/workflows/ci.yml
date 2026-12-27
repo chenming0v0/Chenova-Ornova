@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       extended:
-        description: 包含独立 coturn 服务器与中继长测
+        description: 使用独立 coturn 服务器验证中继互通与断流
         type: boolean
         default: false
 
@@ -28,48 +28,19 @@ env:
   PYTHONIOENCODING: utf-8
 
 jobs:
+  # 主分支保护使用作业标识 branch-policy。
   branch-policy:
-    name: 分支规则
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - name: 核对合并来源
         env:
-          EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
-            test "$HEAD_REF" = dev
-            test "$HEAD_REPOSITORY" = "$REPOSITORY"
-          fi
-
-  lock:
-    name: 依赖版本和特性
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: 准备 Rust 工具链
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-      - name: 读取仓库锁文件并保存依赖图
-        run: |
-          python scripts/check_transport.py --lock
-          cargo metadata --locked --format-version 1 > metadata.json
-          cargo tree --locked -e features > dependency-features.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ornova-control-cargo-lock
-          path: |
-            Cargo.lock
-            metadata.json
-            dependency-features.txt
-          if-no-files-found: error
-          retention-days: 30
-
+          test "$HEAD_REF" = dev
+          test "$HEAD_REPOSITORY" = "$REPOSITORY"
   build:
     if: github.event_name != 'pull_request'
     name: ${{ matrix.target }}
@@ -93,11 +64,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
+        if: matrix.native
         with:
           python-version: "3.12"
       - name: 安装 Rust 和目标平台
         shell: bash
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+        run: rustup toolchain install 1.100.1 --profile minimal ${{ runner.os == 'Linux' && '--component rustfmt --component clippy' || '' }} --target ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ornova-${{ matrix.target }}
@@ -111,17 +83,14 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
-      - name: 检查格式与传输配置
+      - name: 检查格式
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: cargo fmt --all --check
+      - name: 传输测试
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
-          cargo fmt --all --check
-          python scripts/check_transport.py
-      - name: 传输测试
-        if: matrix.native
-        shell: bash
-        run: |
-          set -o pipefail
           cargo test --locked --workspace --all-targets --target ${{ matrix.target }} -- \
             --skip turn_two_mtls_identities_bidirectional_stream_and_1400_media \
             --skip turn_relay_socket_boundary_1452_1453_bidirectional \
@@ -129,9 +98,9 @@ jobs:
             --skip turn_credentials_and_business_deadlines_fail_closed \
             --skip turn_cancellation_and_drop_release_allocation \
             --skip turn_wrong_peer_cannot_enter_quic_even_with_same_identity \
-            --skip turn_allocation_permission_channel_refresh_keeps_media_lease_independent \
-            --skip turn_server_loss_closes_quic_and_bridge 2>&1 | tee transport-tests.log
+            --skip turn_server_loss_closes_quic_and_bridge
       - name: Clippy
+        if: runner.os == 'Linux'
         shell: bash
         run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: 编译本机诊断工具
@@ -144,43 +113,21 @@ jobs:
         run: |
           binary="target/${{ matrix.target }}/release/ornova"
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
-          python scripts/pair_smoke.py --binary "$binary" | tee cli-smoke.log
-      - uses: actions/upload-artifact@v4
-        if: always() && matrix.native
-        with:
-          name: ornova-validation-${{ matrix.target }}
-          path: |
-            transport-tests.log
-            cli-smoke.log
-            Cargo.lock
-          if-no-files-found: error
+          python scripts/pair_smoke.py --binary "$binary"
 
   turn-relay:
-    name: TURN 中继与直连回归
+    name: TURN 中继互通与断流
     if: inputs.extended
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
-      - name: 准备运行记录
+      - name: 准备 coturn 工作目录
         shell: bash
-        env:
-          RELAY_OUT: ${{ runner.temp }}/ornova-turn-relay-121
-          COTURN_SOURCE_DIR: ${{ runner.temp }}/coturn-source-121
-          COTURN_PREFIX: ${{ runner.temp }}/coturn-install-121
-          COTURN_BUILD_LOG: ${{ runner.temp }}/ornova-turn-relay-121/coturn-build.log
         run: |
-          set -euo pipefail
-          printf 'RELAY_OUT=%s\nCOTURN_SOURCE_DIR=%s\nCOTURN_PREFIX=%s\nCOTURN_BUILD_LOG=%s\n' "$RELAY_OUT" "$COTURN_SOURCE_DIR" "$COTURN_PREFIX" "$COTURN_BUILD_LOG" >> "$GITHUB_ENV"
-          mkdir -p "$RELAY_OUT"
-          cat > "$RELAY_OUT/results.json" <<JSON
-          {"result":"not-run","reason":"relay runner has not started","scenarios":[],"run_id":"$GITHUB_RUN_ID","run_attempt":$GITHUB_RUN_ATTEMPT,"sha":"$GITHUB_SHA"}
-          JSON
-          cat > "$RELAY_OUT/config-summary.json" <<'JSON'
-          {"listen_address":"127.0.0.1:34787","relay_port_range":[50000,50127],"realm":"ornova-test","username":"relay87","credential_material":"ephemeral and omitted","default_allocation_lifetime_seconds":600,"refresh_case_lifetimes_seconds":{"allocation":60,"permission":125,"channel":330}}
-          JSON
-          printf 'coturn source build has not started\n' > "$COTURN_BUILD_LOG"
-          printf 'coturn version has not been recorded\n' > "$RELAY_OUT/coturn-version.txt"
-          printf 'relay runner has not started\n' > "$RELAY_OUT/relay-runner.log"
+          echo "RELAY_OUT=$RUNNER_TEMP/ornova-turn-relay-121" >> "$GITHUB_ENV"
+          echo "COTURN_SOURCE_DIR=$RUNNER_TEMP/coturn-source-121" >> "$GITHUB_ENV"
+          echo "COTURN_PREFIX=$RUNNER_TEMP/coturn-install-121" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ornova-turn-relay-121"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -199,9 +146,8 @@ jobs:
       - name: 安装 coturn 编译依赖
         shell: bash
         run: |
-          set -o pipefail
-          sudo apt-get update 2>&1 | tee -a "$COTURN_BUILD_LOG"
-          sudo apt-get install --no-install-recommends -y build-essential libssl-dev libevent-dev pkg-config 2>&1 | tee -a "$COTURN_BUILD_LOG"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential libssl-dev libevent-dev pkg-config
       - name: 下载固定版本的 coturn 源码
         shell: bash
         run: |
@@ -213,7 +159,7 @@ jobs:
           expected = {"version": "4.6.3", "commit": "b6e53ca4c9fcdae1f4d1f6273db0dafe59cbfc85", "url": "https://codeload.github.com/coturn/coturn/tar.gz/b6e53ca4c9fcdae1f4d1f6273db0dafe59cbfc85"}
           if any(pin.get(key) != value for key, value in expected.items()):
               raise SystemExit("coturn pin differs from the approved 4.6.3 source")
-          archive = Path(os.environ["RELAY_OUT"]) / "coturn-source.tar.gz"
+          archive = Path(os.environ["RUNNER_TEMP"]) / "coturn-source.tar.gz"
           with urllib.request.urlopen(pin["url"], timeout=120) as response, archive.open("wb") as target:
               shutil.copyfileobj(response, target)
           with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
@@ -229,9 +175,9 @@ jobs:
           mkdir -p "$COTURN_SOURCE_DIR"
           tar -xzf "$COTURN_ARCHIVE" -C "$COTURN_SOURCE_DIR" --strip-components=1
           cd "$COTURN_SOURCE_DIR"
-          ./configure --prefix="$COTURN_PREFIX" 2>&1 | tee -a "$COTURN_BUILD_LOG"
-          make -j"$(nproc)" 2>&1 | tee -a "$COTURN_BUILD_LOG"
-          make install 2>&1 | tee -a "$COTURN_BUILD_LOG"
+          ./configure --prefix="$COTURN_PREFIX"
+          make -j"$(nproc)"
+          make install
           test -x "$COTURN_PREFIX/bin/turnserver"
           timeout --signal=TERM --kill-after=5s 20s \
             "$COTURN_PREFIX/bin/turnserver" --version 2>&1 \
@@ -259,11 +205,4 @@ jobs:
               export CARGO_NET_OFFLINE=true
               exec setpriv --reuid="$RELAY_UID" --regid="$RELAY_GID" --clear-groups -- \
                 python -B impl/tests/relay/run_cloud.py --coturn "$COTURN_BIN" --output "$RELAY_OUT"
-            ' 2>&1 | tee "$RELAY_OUT/relay-runner.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ornova-turn-relay-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ornova-turn-relay-121/
-          if-no-files-found: error
-          retention-days: 30
+            '

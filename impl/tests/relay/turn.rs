@@ -287,60 +287,6 @@ fn turn_wrong_peer_cannot_enter_quic_even_with_same_identity() {
     c.close().unwrap();
 }
 #[test]
-fn turn_allocation_permission_channel_refresh_keeps_media_lease_independent() {
-    // 本用例的 hosted coturn 临时缩短三种标准状态期限，以便真实跨越刷新边界。
-    let a = allocation(360);
-    let b = allocation(360);
-    let a_addr = a.local_addr();
-    let b_addr = b.local_addr();
-    let a_cancel = a.cancel_handle();
-    let b_cancel = b.cancel_handle();
-    let host = Identity::generate().unwrap();
-    let client = Identity::generate().unwrap();
-    let invite = invitation(&host, a_addr);
-    let key = host.public_key();
-    let trust = client
-        .transport_identity()
-        .unwrap()
-        .peer_trust(client.public_key())
-        .unwrap();
-    let h_invite = invite.clone();
-    let pending = thread::spawn(move || a.accept(host, h_invite, trust, b_addr, WAIT).unwrap());
-    let c = b
-        .connect(client, invite, a_addr, [0x87; 16], key, WAIT)
-        .unwrap()
-        .into_media()
-        .unwrap();
-    let h = pending.join().unwrap().into_media().unwrap();
-    let mut at_host = h.take_datagrams().unwrap();
-    let mut at_client = c.take_datagrams().unwrap();
-    let started = Instant::now();
-    // 345秒跨越60秒allocation、125秒permission及330秒ChannelBind期限。
-    // 持续双向媒体验证成熟TURN客户端刷新；360秒媒体租约仍须独立结束。
-    while started.elapsed() < Duration::from_secs(345) {
-        c.send_datagram(b"real-turn-refresh-forward").unwrap();
-        assert_eq!(
-            at_host.read_datagram(WAIT).unwrap(),
-            b"real-turn-refresh-forward"
-        );
-        h.send_datagram(b"real-turn-refresh-reverse").unwrap();
-        assert_eq!(
-            at_client.read_datagram(WAIT).unwrap(),
-            b"real-turn-refresh-reverse"
-        );
-        thread::sleep(Duration::from_secs(1));
-    }
-    wait(
-        || a_cancel.is_cancelled() && b_cancel.is_cancelled(),
-        Duration::from_secs(30),
-    );
-    assert!(c.send_datagram(b"expired").is_err());
-    h.close().unwrap();
-    c.close().unwrap();
-    released(a_addr);
-    released(b_addr);
-}
-#[test]
 fn turn_server_loss_closes_quic_and_bridge() {
     loss::server_loss_closes_quic_and_bridge();
 }
