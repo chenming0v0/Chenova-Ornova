@@ -81,7 +81,7 @@ ornova stun 0.0.0.0:0 STUN服务器IP:3478
 
 ## 构建和验收
 
-[01 · 自动化测试](.github/workflows/ci.yml) 使用已提交的 Cargo.lock。Linux 运行格式检查、Clippy 和 QUIC/mTLS 测试，Linux 与 Windows 编译并验证双进程 CLI 互通，Android arm64 使用 NDK 28.2.13676358 与 API 24 交叉检查。手动勾选扩展测试可在隔离网络中使用独立 coturn 验证中继互通与断流。
+[01 · 自动化测试](.github/workflows/ci.yml) 使用已提交的 Cargo.lock。在 `dev` 推送时，Linux 运行格式检查、QUIC/mTLS 测试与双进程互通测试。Windows 和 Android 的编译由三平台构建工作流负责。手动勾选扩展测试可在隔离网络中使用独立 coturn 验证中继互通与断流。
 
 网络测试覆盖合法与错误证书、旧 PKCS#8、同 socket、登记隔离、一次消费、半帧、队列回压、取消、双向初始丢包与数据包篡改/复制。旧自制握手与密码向量已删除。
 
