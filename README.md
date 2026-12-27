@@ -81,11 +81,11 @@ ornova stun 0.0.0.0:0 STUN服务器IP:3478
 
 ## 构建和验收
 
-[protocol-control.yml](.github/workflows/protocol-control.yml) 保持 dev/main 隔离。云端使用仓库提交的 Cargo.lock，保存锁文件、metadata 和 features，执行 fmt/clippy、真实 QUIC/mTLS 测试、独立 CLI 双进程；Linux/Windows 原生运行，Android NDK28.2.13676358/API24 交叉构建。Android arm64 真机互通需另行留存证据。
+[01 · 自动化测试](.github/workflows/ci.yml) 保持 dev/main 隔离。云端使用仓库提交的 Cargo.lock，保存锁文件、metadata 和 features，执行 fmt/clippy、真实 QUIC/mTLS 测试、独立 CLI 双进程；Linux/Windows 原生运行，Android NDK28.2.13676358/API24 交叉构建。Android arm64 真机互通需另行留存证据。
 
 网络测试覆盖合法与错误证书、旧 PKCS#8、同 socket、登记隔离、一次消费、半帧、队列回压、取消、双向初始丢包与数据包篡改/复制。旧自制握手与密码向量已删除。
 
-[构建协议库与诊断工具](.github/workflows/protocol-build.yml) 支持版本标签、手动运行和 dev 打包脚本变更。各平台分发包含 rlib、静态库、CLI、Cargo.lock、依赖源码、许可证与构建信息。媒体、输入、TURN/中继和完整账号会话 UI 由产品层接入；Sunshine/Moonlight 保留上游协议。
+[02 · 构建协议库与诊断工具](.github/workflows/build.yml) 支持版本标签、手动运行和 dev 打包脚本变更。各平台分发包含 rlib、静态库、CLI、Cargo.lock、依赖源码、许可证与构建信息。媒体、输入、TURN/中继和完整账号会话 UI 由产品层接入；Sunshine/Moonlight 保留上游协议。
 
 ## 许可
 

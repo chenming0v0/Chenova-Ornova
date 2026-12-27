@@ -4,7 +4,7 @@ on:
   push:
     tags: ['v*']
     branches: [dev]
-    paths: ['.github/workflows/protocol-build.yml', 'scripts/package_*.py', 'scripts/archive_files.py']
+    paths: ['.github/workflows/build.yml', 'scripts/package_*.py', 'scripts/archive_files.py']
   workflow_dispatch:
 permissions:
   contents: read
