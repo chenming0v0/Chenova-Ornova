@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: 01 · 自动化测试
+
+on:
+  push:
+    branches: [dev]
+    paths-ignore: ['**/*.md', 'docs/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: 使用独立 coturn 服务器验证中继互通与断流
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ornova-control-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  # 主分支保护使用作业标识 branch-policy。
+  branch-policy:
+    timeout-minutes: 1
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 核对合并来源
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          test "$HEAD_REF" = dev
+          test "$HEAD_REPOSITORY" = "$REPOSITORY"
+  build:
+    if: github.event_name != 'pull_request'
+    name: 传输协议与双进程互通
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装 Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ornova-ci-linux
+      - name: 检查格式
+        run: cargo fmt --all --check
+      - name: 传输测试
+        run: |
+          cargo test --locked --workspace --all-targets -- \
+            --skip turn_two_mtls_identities_bidirectional_stream_and_1400_media \
+            --skip turn_relay_socket_boundary_1452_1453_bidirectional \
+            --skip turn_rejects_insufficient_peer_mtu_and_fragmenting_relay \
+            --skip turn_credentials_and_business_deadlines_fail_closed \
+            --skip turn_cancellation_and_drop_release_allocation \
+            --skip turn_wrong_peer_cannot_enter_quic_even_with_same_identity \
+            --skip turn_server_loss_closes_quic_and_bridge
+      - name: 编译本机诊断工具
+        run: cargo build --locked --workspace --bins
+      - name: 双进程互通
+        run: python scripts/pair_smoke.py --binary target/debug/ornova
+
+  turn-relay:
+    name: TURN 中继互通与断流
+    if: inputs.extended
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 准备 coturn 工作目录
+        shell: bash
+        run: |
+          echo "RELAY_OUT=$RUNNER_TEMP/ornova-turn-relay-121" >> "$GITHUB_ENV"
+          echo "COTURN_SOURCE_DIR=$RUNNER_TEMP/coturn-source-121" >> "$GITHUB_ENV"
+          echo "COTURN_PREFIX=$RUNNER_TEMP/coturn-install-121" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ornova-turn-relay-121"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 准备 Rust 工具链
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ornova-relay
+      - name: 隔离网络前准备锁定依赖
+        shell: bash
+        run: cargo fetch --locked
+      - name: 安装 coturn 编译依赖
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential libssl-dev libevent-dev pkg-config
+      - name: 下载固定版本的 coturn 源码
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, shutil, urllib.request
+          from pathlib import Path
+          entries = json.loads(Path("impl/tests/relay/upstream-sources.json").read_text(encoding="utf-8"))
+          pin = next(item for item in entries if item.get("name") == "coturn")
+          expected = {"version": "4.6.3", "commit": "b6e53ca4c9fcdae1f4d1f6273db0dafe59cbfc85", "url": "https://codeload.github.com/coturn/coturn/tar.gz/b6e53ca4c9fcdae1f4d1f6273db0dafe59cbfc85"}
+          if any(pin.get(key) != value for key, value in expected.items()):
+              raise SystemExit("coturn pin differs from the approved 4.6.3 source")
+          archive = Path(os.environ["RUNNER_TEMP"]) / "coturn-source.tar.gz"
+          with urllib.request.urlopen(pin["url"], timeout=120) as response, archive.open("wb") as target:
+              shutil.copyfileobj(response, target)
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
+              stream.write(f"COTURN_ARCHIVE={archive}\n")
+              stream.write(f"ORNOVA_COTURN_SOURCE_VERSION={pin['version']}\nORNOVA_COTURN_SOURCE_COMMIT={pin['commit']}\n")
+              stream.write(f"ORNOVA_COTURN_SOURCE_URL={pin['url']}\n")
+          print(f"verified coturn {pin['version']} {pin['commit']} bytes:{archive.stat().st_size}")
+          PY
+      - name: 编译 coturn
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$COTURN_SOURCE_DIR"
+          tar -xzf "$COTURN_ARCHIVE" -C "$COTURN_SOURCE_DIR" --strip-components=1
+          cd "$COTURN_SOURCE_DIR"
+          ./configure --prefix="$COTURN_PREFIX"
+          make -j"$(nproc)"
+          make install
+          test -x "$COTURN_PREFIX/bin/turnserver"
+          timeout --signal=TERM --kill-after=5s 20s \
+            "$COTURN_PREFIX/bin/turnserver" --version 2>&1 \
+            | tee "$RELAY_OUT/coturn-version.txt"
+          printf '%s\n' "$ORNOVA_COTURN_SOURCE_VERSION" | cmp - "$RELAY_OUT/coturn-version.txt"
+          echo "COTURN_BIN=$COTURN_PREFIX/bin/turnserver" >> "$GITHUB_ENV"
+      - name: 在独立网络命名空间运行 TURN 测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ORNOVA_TEST_ISOLATED_NET=1
+          export ORNOVA_HOST_NETNS="$(readlink /proc/self/ns/net)"
+          export RELAY_UID="$(id -u)"
+          export RELAY_GID="$(id -g)"
+          export RELAY_HOME="$HOME"
+          export RELAY_PATH="$PATH"
+          export RELAY_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,RELAY_OUT,COTURN_BIN,ORNOVA_TEST_ISOLATED_NET,ORNOVA_HOST_NETNS,ORNOVA_COTURN_SOURCE_VERSION,ORNOVA_COTURN_SOURCE_COMMIT,ORNOVA_COTURN_SOURCE_URL,RELAY_UID,RELAY_GID,RELAY_HOME,RELAY_PATH,RELAY_CARGO_HOME \
+            unshare --net -- bash -euo pipefail -c '
+              test "$(readlink /proc/self/ns/net)" != "$ORNOVA_HOST_NETNS"
+              ip link set lo up
+              export HOME="$RELAY_HOME"
+              export PATH="$RELAY_PATH"
+              export CARGO_HOME="$RELAY_CARGO_HOME"
+              export CARGO_NET_OFFLINE=true
+              exec setpriv --reuid="$RELAY_UID" --regid="$RELAY_GID" --clear-groups -- \
+                python -B impl/tests/relay/run_cloud.py --coturn "$COTURN_BIN" --output "$RELAY_OUT"
+            '

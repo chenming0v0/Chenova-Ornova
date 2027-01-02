@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: 02 · 构建协议库与诊断工具
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: '1'
+jobs:
+  source:
+    name: 离线源码与依赖
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 收集锁文件指定的依赖
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo vendor --locked vendor > vendor-config.toml
+      - name: 整理对应源码和许可证
+        run: python scripts/package_source.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ornova-control-source
+          path: source-dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+
+  build:
+    name: 编译打包 · ${{ matrix.target }}
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            target: aarch64-linux-android
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 13
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装 Rust 和目标平台
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ornova-${{ matrix.target }}
+      - name: 准备 Android NDK
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$ndk_bin/aarch64-linux-android24-clang"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+      - name: 编译静态库与诊断工具
+        shell: bash
+        run: cargo build --locked --release --workspace --lib --bins --target ${{ matrix.target }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ornova-control-source
+          path: build/source-input
+      - name: 生成平台发行包
+        shell: bash
+        run: python scripts/package_dist.py --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chenova-Ornova-release-${{ matrix.target }}
+          path: release-upload/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
