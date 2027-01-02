@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    media::{self, Command, MEDIA_DATAGRAM_CAP, MEDIA_MAX_STREAMS},
+    media::{self, Command, MEDIA_DATAGRAM_CAP, MEDIA_MAX_STREAMS, MEDIA_SESSION_MAX_LIFETIME},
     media_stream::{self, StreamParts},
     CancelHandle,
 };
 use crate::{Error, Result};
-use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
 };
 use tokio::{
     sync::{mpsc, OwnedSemaphorePermit, Semaphore},
@@ -46,7 +43,7 @@ pub(super) fn channels() -> (media::Parts, Driver) {
 pub(super) async fn serve(connection: quinn::Connection, mut driver: Driver) {
     let slots = Arc::new(Semaphore::new(MEDIA_MAX_STREAMS));
     let mut tasks = JoinSet::new();
-    let lifetime = tokio::time::sleep(Duration::from_secs(3600));
+    let lifetime = tokio::time::sleep(MEDIA_SESSION_MAX_LIFETIME);
     tokio::pin!(lifetime);
     let mut commands_open = true;
     loop {

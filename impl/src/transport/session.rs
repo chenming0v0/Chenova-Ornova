@@ -229,11 +229,16 @@ pub(crate) async fn serve_diagnostic(
         }
         Ok(())
     };
+    let max_lifetime = if established.grant == Grant::MediaSession {
+        media::MEDIA_SESSION_MAX_LIFETIME
+    } else {
+        Duration::from_secs(3600)
+    };
     let result = tokio::select! {
         result = reader => result,
         result = writer => result,
         _ = established.connection.closed() => Err(Error::Closed),
-        _ = tokio::time::sleep(Duration::from_secs(3600)) => Err(Error::SessionExpired),
+        _ = tokio::time::sleep(max_lifetime) => Err(Error::SessionExpired),
     };
     if established.grant == Grant::DiagnosticEcho {
         established.connection.close(0u32.into(), b"closed");

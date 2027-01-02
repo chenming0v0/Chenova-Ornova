@@ -17,6 +17,8 @@ pub const MEDIA_MAX_STREAMS: usize = 16;
 pub const MEDIA_CHUNK_SIZE: usize = 16 * 1024;
 /// 整包资源上限；可发送长度始终取Quinn当前路径上限，不表示路径已探测成功。
 pub const MEDIA_DATAGRAM_CAP: usize = 1452;
+/// 与后端 media_session_max_seconds=28800 对齐。
+pub(crate) const MEDIA_SESSION_MAX_LIFETIME: Duration = Duration::from_secs(8 * 3600);
 pub(super) const COMMAND_BUDGET: Duration = Duration::from_secs(1);
 
 pub(super) enum Command {
